@@ -21,6 +21,7 @@ graph_base_hg2: "/private/groups/cgl/hprc-graphs/hprc-v2.0-feb28/hprc-v2.0-mc-ch
 minparams: "k31.w50.W"
 chm13_ref: "/private/groups/migalab/references/CHM13/chm13v2.0.fa"
 HG002v101_ref: "/private/groups/migalab/kkyriaki/references/unziped/hg002v1.0.1.fasta"
+HG002v101_ref_index: "/private/groups/migalab/kkyriaki/references/unziped/hg002v1.0.1.fasta.fai"
 
 MINIMAP:
   kmerSize: 17
@@ -43,13 +44,20 @@ DISPLAYPAF:
   bin: "/private/groups/migalab/shnegi/vg_anchors_project/DisplayPafAlignments"
 
 SHASTA:
-  bin: "/private/groups/migalab/shnegi/vg_anchors_project/shasta"
+  bin: "/private/groups/migalab/shnegi/vg_anchors_project/shasta-dev"
+  # bin: "/private/groups/migalab/shnegi/vg_anchors_project/shasta_test"
   conf: "/private/groups/migalab/shnegi/vg_anchors_project/anchors.conf"
 
 VG_ANCHORS:
-  conf: "vg_anchors_config.ini"
+  conf: "/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/vg_anchors_config.ini"
 
-TMPDIR: "/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/tmp"
+CHUNK_POINT_FINDING:
+  bin: "/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/snarl_tree_builder_cpp/chunk_point_finding"
+  target_leaf_snarls: 80000
+  # tsv: "/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/snarl_tree_builder_cpp/chunk_points_t80k_m35k_v1000_NEW.tsv"
+  tsv: "/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/snarl_tree_builder_cpp/chunk_points_t80k_m35k_d50_D75_v1000_NEW.tsv"
+
+TMPDIR: "/data/tmp"
 
 # Control which part of the workflow to run.
 RUN_MODE: "no_positive_control"       # "no_positive_control" | "positive_control_only"
@@ -58,14 +66,141 @@ READ_TYPE: "raw"                       # Controls whether to use error corrected
 RUN_GBZ_QUERY: True               # If True, run gbz query for subgraph extraction (pg.vg, dist, gaf)
 USE_FULL_GRAPH: False             # If True, use full graph for anchor generation and gbz queried reads and index. NOTE: This will overwrite the anchors/ directory.
 RUN_DEBUGGING: False              # If True, generate all debugging output files (reliable snarls files, bandage debugging files, etc.)
+USE_SHASTA2: False
+RUN_REGIONAL_MODE: False
+RUN_HIFIASM: False
+
+## Workflow control flags
+ASSEMBLE_CHUNKS: True
+ASSEMBLE_ENTIRE_CHROMOSOME: False
+STITCH_CHUNKS_PER_CHROMOSOME: True
 
 slurm_extra: "--exclude=phoenix-[00-10,22-24]"
 exclusive_timing: true
 
+####### WHOLE GENOME TESTS ########
+# region_id: "wgtest_10_all"
+# region_id: "wgtest_d1_D1_80k_v1000_a40"
+region_id: "wgtest_d50_D75_80k_v1000_a40"
+# region_id: "testing"
+# region_id: "wgtest_80k_v80_a40"
+# region_id: "testing_errors"
+# region_id: "wgtest_new_3"
+# region_id: "wgtest_10"
+# region_id: "wgtest_30"
+# region_id: "wgtest_50"
+# region_id: "wgtest_50_c108"
+
+
 ####### REGIONS TO ASSEMBLE ########
-region:
-  chromosome: "chr5"
-  start: "70409744"
-  end: "71737821"
-  flank: 1000000
-region_id: "smn"
+# region:
+#   chromosome: "chr13"
+#   start: "23500000"
+#   end: "27500000"
+#   flank: 5000000
+# region_id: "chr13-4Mb"
+
+# region:
+#   chromosome: "chr5"
+#   start: "70409744"
+#   end: "71737821"
+#   flank: 1000000
+# region_id: "smn"
+
+# region:
+#   chromosome: "chr1"
+#   start: "0"
+#   end: "30000000"
+#   flank: 1000000
+# region_id: "chr1_30Mb"
+
+# region:
+#   chromosome: "chr2"
+#   start: "0"
+#   end: "250000000"
+#   flank: 0
+# region_id: "chr1_parallel_test"
+
+# region:
+#   chromosome: "chr1"
+#   start: "0"
+#   end: "248387327"
+#   flank: 1000000
+# region_id: "chr1_full"
+
+# region:
+#   chromosome: "chr1"
+#   start: "154314275"
+#   end: "154416264"
+#   flank: 1000000
+# region_id: "chr1A"
+
+# region:
+#   chromosome: "chr15"
+#   start: "41306922"
+#   end: "41625624"
+#   flank: 5000000
+# region_id: "strc"
+
+# region:
+#   chromosome: "chr7"
+#   start: "103277870"
+#   end: "104283486"
+#   flank: 5000000
+# region_id: "POLR2J3"
+
+# region:
+#   chromosome: "chr6"
+#   start: "31798842"
+#   end: "31960826"
+#   flank: 1000000
+# region_id: "rccx"
+
+# region:
+#   chromosome: "chr6"
+#   start: "31698842"
+#   end: "32060826"
+#   flank: 1000000
+# region_id: "rccx_ext"
+
+# region:
+#   chromosome: "chr22"
+#   start: "21775882"
+#   end: "22130996"
+#   flank: 5000000
+# region_id: "HIC2"
+
+# region:
+#   chromosome: "chr22"
+#   start: "20000000"
+#   end: "24000000"
+#   flank: 5000000
+# region_id: "HIC2_4Mb"
+
+# region:
+#   chromosome: "chr1"
+#   start: "108156271"
+#   end: "108604018"
+#   flank: 1000000
+# region_id: "NBPF4-6-small"
+
+# region:
+#   chromosome: "chr17"
+#   start: "60234369"
+#   end: "61071097"
+#   flank: 1000000
+# region_id: "dhx40"
+
+# region:
+#   chromosome: "chr21"
+#   start: "42063004"
+#   end: "42886794"
+#   flank: 4000000
+# region_id: "PWP2"
+
+# region:
+#   chromosome: "chr16"
+#   start: "2160175"
+#   end: "3022916"
+#   flank: 1000000
+# region_id: "PDPK"

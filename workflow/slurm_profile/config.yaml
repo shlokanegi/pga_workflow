@@ -1,0 +1,32 @@
+# slurm_profile/config.yaml
+jobs: 100
+# cluster: "{sys.executable} workflow/slurm_profile/slurm-submit.py"
+# Global resource pools - these limit total resource usage across all jobs
+# Jobs will run in parallel as long as they fit within these limits
+resources:
+  - query_slots=10  # hard cap: at most 10 query jobs in flight across all groups
+  - shasta_slots=24
+  - cores=384 # Total cores available across all jobs (half node: 128 cores)
+  # - mem_mb=512000  # Total memory available across all jobs (1TB = 1,000,000 MB)
+  # - mem_mb=1024000  # Total memory available across all jobs (1TB = 1,000,000 MB)
+  - mem_mb=2100000  # Total memory available across all jobs (1TB = 1,000,000 MB)
+restart-times: 0
+# max-jobs-per-second: 10
+max-status-checks-per-second: 1
+local-cores: 1
+latency-wait: 5
+use-singularity: true
+singularity-args: "-B /private/groups/,/data"
+printshellcmds: true
+keep-going: True
+rerun-incomplete: True
+keep-incomplete: True
+nolock: True
+
+# Default resources to request for jobs. We add a custom slurm_nodelist
+# which our slurm-submit.py script will use to prefer a specific node.
+# Note: Without --exclusive, jobs can start on a partially-used node (no need to wait for idle node).
+# Snakemake's resource pools (128 cores, 1TB memory) ensure we don't exceed our reservation.
+# Other users may use unused resources on the node, but we're guaranteed our 128 cores/1TB.
+# default-resources:
+#   - slurm_nodelist="phoenix-17"

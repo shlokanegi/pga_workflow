@@ -160,7 +160,6 @@ if config.get("RUN_GBZ_QUERY", False):
             output:
                 anchors_dictionary="results_hs/hs-{k}/{sample_id}/{region_id}/ec/anchors/subgraph.pkl"
             input:
-                vg_anchors_config=config["VG_ANCHORS"]["conf"],
                 subgraph_pg_dist="results_hs/hs-{k}/{sample_id}/{region_id}/ec/query/subgraph.pg.dist",
                 subgraph_pg_vg="results_hs/hs-{k}/{sample_id}/{region_id}/ec/query/subgraph.pg.vg"
             benchmark: "benchmarks/{sample_id}/hs-{k}/{region_id}/generate_anchors_dictionary_with_subgraph_for_ec_reads.benchmark.txt"
@@ -171,7 +170,7 @@ if config.get("RUN_GBZ_QUERY", False):
                 slurm_partition=choose_partition(10)
             shell:
                 """
-                vg-anchors --config {input.vg_anchors_config} build --graph {input.subgraph_pg_vg} --index {input.subgraph_pg_dist} \
+                vg_anchor build --graph {input.subgraph_pg_vg} --index {input.subgraph_pg_dist} \
                     --output-prefix results_hs/hs-{wildcards.k}/{wildcards.sample_id}/{wildcards.region_id}/ec/anchors/subgraph > {log} 2>&1
                 """
 
@@ -179,9 +178,9 @@ if config.get("RUN_GBZ_QUERY", False):
             output:
                 anchors="results_hs/hs-{k}/{sample_id}/{region_id}/ec/anchors/subgraph.anchors.json.extended.jsonl",
                 params_log="results_hs/hs-{k}/{sample_id}/{region_id}/ec/anchors/params_run.log",
+                profile_data="results_hs/hs-{k}/{sample_id}/{region_id}/ec/anchors/get_anchors.prof",
                 **({} if not config.get("RUN_DEBUGGING") else {"read_processed_tsv": "results_hs/hs-{k}/{sample_id}/{region_id}/ec/anchors/subgraph.anchors.json.reads_processed.tsv"})
             input:
-                vg_anchors_config=config["VG_ANCHORS"]["conf"],
                 anchors_dictionary="results_hs/hs-{k}/{sample_id}/{region_id}/ec/anchors/subgraph.pkl",
                 chunked_gaf="results_hs/hs-{k}/{sample_id}/{region_id}/ec/query/subgraph.gaf",
                 subgraph_pg_vg="results_hs/hs-{k}/{sample_id}/{region_id}/ec/query/subgraph.pg.vg",
@@ -196,7 +195,7 @@ if config.get("RUN_GBZ_QUERY", False):
                 slurm_partition=choose_partition(30)
             shell:
                 """
-                vg-anchors --config {input.vg_anchors_config} get-anchors \
+                python -m cProfile -o {output.profile_data} $(which vg_anchor) get-anchors \
                     --dictionary {input.anchors_dictionary} \
                     --threads {params.processes} \
                     --graph {input.subgraph_pg_vg} \
@@ -210,7 +209,6 @@ if config.get("RUN_GBZ_QUERY", False):
             output:
                 anchors_dictionary="results_hs/hs-{k}/{sample_id}/{region_id}/ec/anchors/subgraph.pkl"
             input:
-                vg_anchors_config=config["VG_ANCHORS"]["conf"],
                 subgraph_pg_dist="results_hs/{k}/{sample_id}/{region_id}/ec/query/subgraph.pg.dist",
                 sampled_pg_vg="results_hs/graph/{sample_id}/{sample_id}-{k}-sampled.ec.pg.vg",
             benchmark: "benchmarks/{sample_id}/hs-{k}/{region_id}/generate_anchors_dictionary_with_full_graph_and_gbz_query_for_ec_reads.benchmark.txt"
@@ -222,7 +220,7 @@ if config.get("RUN_GBZ_QUERY", False):
             shell:
                 """
                 echo "Generating anchors dictionary with full graph and GBZ query..."
-                vg-anchors --config {input.vg_anchors_config} build --graph {input.sampled_pg_vg} --index {input.subgraph_pg_dist} \
+                vg_anchor build --graph {input.sampled_pg_vg} --index {input.subgraph_pg_dist} \
                     --output-prefix results_hs/hs-{wildcards.k}/{wildcards.sample_id}/{wildcards.region_id}/ec/anchors/subgraph > {log} 2>&1
                 """
 
@@ -230,9 +228,9 @@ if config.get("RUN_GBZ_QUERY", False):
             output:
                 anchors="results_hs/hs-{k}/{sample_id}/{region_id}/ec/anchors/subgraph.anchors.json.extended.jsonl",
                 params_log="results_hs/hs-{k}/{sample_id}/{region_id}/ec/anchors/params_run.log",
+                profile_data="results_hs/hs-{k}/{sample_id}/{region_id}/ec/anchors/get_anchors.prof",
                 **({} if not config.get("RUN_DEBUGGING") else {"read_processed_tsv": "results_hs/hs-{k}/{sample_id}/{region_id}/ec/anchors/subgraph.anchors.json.reads_processed.tsv"})
             input:
-                vg_anchors_config=config["VG_ANCHORS"]["conf"],
                 anchors_dictionary="results_hs/hs-{k}/{sample_id}/{region_id}/ec/anchors/subgraph.pkl",
                 chunked_gaf="results_hs/hs-{k}/{sample_id}/{region_id}/ec/query/subgraph.gaf",
                 sampled_pg_vg="results_hs/graph/{sample_id}/{sample_id}-{k}-sampled.ec.pg.vg",
@@ -248,7 +246,7 @@ if config.get("RUN_GBZ_QUERY", False):
             shell:
                 """
                 echo "Getting anchors from GAF with full graph and GBZ query..."
-                vg-anchors --config {input.vg_anchors_config} get-anchors \
+                python -m cProfile -o {output.profile_data} $(which vg_anchor) get-anchors \
                     --dictionary {input.anchors_dictionary} \
                     --threads {params.processes} \
                     --graph {input.sampled_pg_vg} \
@@ -293,9 +291,9 @@ else:
 
     rule generate_anchors_dictionary_for_ec_reads:
         output:
-            anchors_dictionary="results_hs/hs-{k}/{sample_id}/{region_id}/ec/anchors/subgraph.pkl"
+            anchors_dictionary="results_hs/hs-{k}/{sample_id}/{region_id}/ec/anchors/subgraph.pkl",
+            profile_data="results_hs/hs-{k}/{sample_id}/{region_id}/ec/anchors/build.prof"
         input:
-            vg_anchors_config=config["VG_ANCHORS"]["conf"],
             subgraph_pg_dist="results_hs/hs-{k}/{sample_id}/{region_id}/ec/chunk/subgraph.pg.dist",
             sampled_pg_vg="results_hs/graph/{sample_id}/{sample_id}-{k}-sampled.ec.pg.vg"
         benchmark: "benchmarks/{sample_id}/hs-{k}/{region_id}/generate_anchors_dictionary_for_ec_reads.benchmark.txt"
@@ -306,7 +304,7 @@ else:
             slurm_partition=choose_partition(100)
         shell:
             """
-            vg-anchors --config {input.vg_anchors_config} build --graph {input.sampled_pg_vg} --index {input.subgraph_pg_dist} \
+            python -m cProfile -o {output.profile_data} $(which vg_anchor) build --graph {input.sampled_pg_vg} --index {input.subgraph_pg_dist} \
                 --output-prefix results_hs/hs-{wildcards.k}/{wildcards.sample_id}/{wildcards.region_id}/ec/anchors/subgraph > {log} 2>&1
             """
 
@@ -314,9 +312,9 @@ else:
         output:
             anchors="results_hs/hs-{k}/{sample_id}/{region_id}/ec/anchors/subgraph.anchors.json.extended.jsonl",
             params_log="results_hs/hs-{k}/{sample_id}/{region_id}/ec/anchors/params_run.log",
+            profile_data="results_hs/hs-{k}/{sample_id}/{region_id}/ec/anchors/get_anchors.prof",
             **({} if not config.get("RUN_DEBUGGING") else {"read_processed_tsv": "results_hs/hs-{k}/{sample_id}/{region_id}/ec/anchors/subgraph.anchors.json.reads_processed.tsv"})
         input:
-            vg_anchors_config=config["VG_ANCHORS"]["conf"],
             anchors_dictionary="results_hs/hs-{k}/{sample_id}/{region_id}/ec/anchors/subgraph.pkl",
             chunked_gaf="results_hs/hs-{k}/{sample_id}/{region_id}/ec/chunk/subgraph.gaf",
             sampled_pg_vg="results_hs/graph/{sample_id}/{sample_id}-{k}-sampled.ec.pg.vg",
@@ -331,7 +329,7 @@ else:
             slurm_partition=choose_partition(100)
         shell:
             """
-            vg-anchors --config {input.vg_anchors_config} get-anchors \
+            python -m cProfile -o {output.profile_data} $(which vg_anchor) get-anchors \
                 --dictionary {input.anchors_dictionary} \
                 --threads {params.processes} \
                 --graph {input.sampled_pg_vg} \
