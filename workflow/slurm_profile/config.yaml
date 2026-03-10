@@ -1,11 +1,11 @@
 # slurm_profile/config.yaml
-jobs: 100
+jobs: 500
 # cluster: "{sys.executable} workflow/slurm_profile/slurm-submit.py"
 # Global resource pools - these limit total resource usage across all jobs
 # Jobs will run in parallel as long as they fit within these limits
 resources:
   - query_slots=10  # hard cap: at most 10 query jobs in flight across all groups
-  - shasta_slots=24
+  # - shasta_slots=24
   - cores=384 # Total cores available across all jobs (half node: 128 cores)
   # - mem_mb=512000  # Total memory available across all jobs (1TB = 1,000,000 MB)
   # - mem_mb=1024000  # Total memory available across all jobs (1TB = 1,000,000 MB)

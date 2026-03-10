@@ -8,18 +8,21 @@ suppressPackageStartupMessages(library(scales))
 suppressPackageStartupMessages(library(patchwork)) # For combining plots
 
 parse_benchmarks <- function(root_dir) {
-  "
-  Recursively finds and parses all .benchmark.txt files in a directory.
-  Extracts rule_name, chunk_id, and key benchmark stats.
-  "
+  "Recursively finds and parses all .benchmark.txt files in a directory.
+  Extracts rule_name, chunk_id, and key benchmark stats."
   print(paste("Starting benchmark parse in:", root_dir))
   
   benchmark_files <- dir_ls(root_dir, recurse = TRUE, glob = "*.benchmark.txt")
+  
+  # Filter out benchmark files in combined/ directories
+  benchmark_files <- benchmark_files[!str_detect(benchmark_files, "/combined/")]
   
   if (length(benchmark_files) == 0) {
     print("No benchmark data found. Exiting.")
     return(NULL)
   }
+  
+  print(paste("Found", length(benchmark_files), "benchmark files (excluding combined/ directories)"))
   
   all_benchmark_data <- map_dfr(benchmark_files, function(filepath) {
     tryCatch({
@@ -93,6 +96,8 @@ generate_summary_table <- function(df) {
       max_runtime_s = round(max(runtime_s, na.rm = TRUE), 2),
       mean_mem_pss_gb = round(mean(mem_pss_gb, na.rm = TRUE), 2),
       std_mem_pss_gb = round(sd(mem_pss_gb, na.rm = TRUE), 2),
+      min_mem_pss_gb = round(min(mem_pss_gb, na.rm = TRUE), 2),
+      max_mem_pss_gb = round(max(mem_pss_gb, na.rm = TRUE), 2),
       mean_io_out_gb = round(mean(io_out_gb, na.rm = TRUE), 2),
       mean_cpu_time_s = round(mean(cpu_time_s, na.rm = TRUE), 2),
       mean_cpu_load = round(mean(mean_load_percent, na.rm = TRUE), 2),
@@ -108,7 +113,9 @@ generate_summary_table <- function(df) {
       std_runtime_s, 
       min_runtime_s, 
       max_runtime_s,
-      mean_mem_gb, 
+      mean_mem_gb,
+      min_mem_pss_gb,
+      max_mem_pss_gb,
       mean_io_out_gb, 
       mean_cpu_time_s, 
       mean_cpu_load
@@ -200,7 +207,7 @@ save_plots <- function(df, output_dir) {
       mutate(bubble_size = pmax(io_total_gb * 100, 10)) # Scale and set min size
   
   p3 <- ggplot(df_bubble, aes(x = runtime_s, y = mem_pss_gb, color = rule_name)) +
-    geom_point(aes(size = bubble_size), alpha = 0.6, shape = 21, fill_opacity = 0.4, stroke=1) +
+    geom_point(aes(size = bubble_size), alpha = 0.6, shape = 21, stroke = 1) +
     scale_size_continuous(range = c(1, 15)) + # Adjust bubble size range
     labs(
       title = "Runtime vs Memory (Bubble Size = Total I/O)",
@@ -230,6 +237,142 @@ save_plots <- function(df, output_dir) {
   print("All plots saved.")
 }
 
+save_verbose_plots <- function(df, output_dir) {
+  "
+  Creates detailed per-rule plots showing per-chunk statistics.
+  Generates runtime, memory, and CPU efficiency bar plots for each rule.
+  "
+  print(paste("Generating verbose plots to", output_dir))
+  
+  # Create verbose subdirectory
+  verbose_dir <- file.path(output_dir, "verbose")
+  dir_create(verbose_dir)
+  
+  # Filter to only include entries with chunk_id
+  df_chunks <- df %>%
+    filter(!is.na(chunk_id)) %>%
+    arrange(rule_name, chunk_id)
+  
+  if (nrow(df_chunks) == 0) {
+    print("No chunk data found for verbose plots.")
+    return()
+  }
+  
+  # Get unique rules
+  unique_rules <- unique(df_chunks$rule_name)
+  
+  print(paste("Generating verbose plots for", length(unique_rules), "rules"))
+  
+  for (rule in unique_rules) {
+    rule_data <- df_chunks %>%
+      filter(rule_name == rule) %>%
+      arrange(chunk_id)
+    
+    if (nrow(rule_data) == 0) {
+      next
+    }
+    
+    # Sanitize rule name for filename
+    rule_filename <- str_replace_all(rule, "[^A-Za-z0-9_]", "_")
+    
+    # 1. Runtime per chunk bar plot
+    p1 <- ggplot(rule_data, aes(x = reorder(as.factor(chunk_id), runtime_s), y = runtime_s)) +
+      geom_bar(stat = "identity", fill = "darkorange", alpha = 0.7) +
+      labs(
+        title = paste("Runtime per Chunk:", rule),
+        x = "Chunk ID (sorted by runtime)",
+        y = "Runtime (seconds)"
+      ) +
+      theme_bw(base_size = 12) +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1))
+    
+    # Calculate plot width, capped at 20 inches
+    n_chunks <- length(unique(rule_data$chunk_id))
+    plot_width <- min(20, max(8, n_chunks * 0.5))
+    
+    ggsave(file.path(verbose_dir, paste0(rule_filename, "_runtime_per_chunk.png")), 
+           p1, width = plot_width, height = 6, dpi = 150, limitsize = FALSE)
+    
+    # 2. Memory per chunk bar plot
+    p2 <- ggplot(rule_data, aes(x = reorder(as.factor(chunk_id), mem_pss_gb), y = mem_pss_gb)) +
+      geom_bar(stat = "identity", fill = "steelblue", alpha = 0.7) +
+      labs(
+        title = paste("Memory per Chunk:", rule),
+        x = "Chunk ID (sorted by memory)",
+        y = "Memory (GB, Max PSS)"
+      ) +
+      theme_bw(base_size = 12) +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1))
+    
+    ggsave(file.path(verbose_dir, paste0(rule_filename, "_memory_per_chunk.png")), 
+           p2, width = plot_width, height = 6, dpi = 150, limitsize = FALSE)
+    
+    # 3. CPU efficiency per chunk bar plot
+    p3 <- ggplot(rule_data, aes(x = reorder(as.factor(chunk_id), cpu_efficiency_cores), y = cpu_efficiency_cores)) +
+      geom_bar(stat = "identity", fill = "darkgreen", alpha = 0.7) +
+      geom_hline(yintercept = 1.0, linetype = "dashed", color = "red") +
+      labs(
+        title = paste("CPU Efficiency per Chunk:", rule),
+        x = "Chunk ID (sorted by CPU efficiency)",
+        y = "Average Cores Used (cpu_time / runtime)"
+      ) +
+      theme_bw(base_size = 12) +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1))
+    
+    ggsave(file.path(verbose_dir, paste0(rule_filename, "_cpu_efficiency_per_chunk.png")), 
+           p3, width = plot_width, height = 6, dpi = 150, limitsize = FALSE)
+    
+    # 4. Combined 3-panel plot (sorted by chunk_id)
+    # Convert chunk_id to factor for consistent ordering
+    rule_data$chunk_id_factor <- factor(rule_data$chunk_id, levels = sort(unique(rule_data$chunk_id)))
+    
+    # Panel 1: Runtime (sorted by chunk_id)
+    p_runtime_combined <- ggplot(rule_data, aes(x = chunk_id_factor, y = runtime_s)) +
+      geom_bar(stat = "identity", fill = "darkorange", alpha = 0.7) +
+      labs(
+        title = "Runtime per Chunk",
+        x = "Chunk ID",
+        y = "Runtime (seconds)"
+      ) +
+      theme_bw(base_size = 11) +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1))
+    
+    # Panel 2: Memory (sorted by chunk_id)
+    p_memory_combined <- ggplot(rule_data, aes(x = chunk_id_factor, y = mem_pss_gb)) +
+      geom_bar(stat = "identity", fill = "steelblue", alpha = 0.7) +
+      labs(
+        title = "Memory per Chunk",
+        x = "Chunk ID",
+        y = "Memory (GB, Max PSS)"
+      ) +
+      theme_bw(base_size = 11) +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1))
+    
+    # Panel 3: CPU Efficiency (sorted by chunk_id)
+    p_cpu_combined <- ggplot(rule_data, aes(x = chunk_id_factor, y = cpu_efficiency_cores)) +
+      geom_bar(stat = "identity", fill = "darkgreen", alpha = 0.7) +
+      geom_hline(yintercept = 1.0, linetype = "dashed", color = "red") +
+      labs(
+        title = "CPU Efficiency per Chunk",
+        x = "Chunk ID",
+        y = "Average Cores Used"
+      ) +
+      theme_bw(base_size = 11) +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1))
+    
+    # Combine the three panels
+    combined_width <- min(20, max(10, n_chunks * 0.6))
+    p_combined <- p_runtime_combined / p_memory_combined / p_cpu_combined +
+      plot_annotation(title = paste("Per-Chunk Statistics:", rule),
+                      theme = theme(plot.title = element_text(size = 14, face = "bold", hjust = 0.5)))
+    
+    ggsave(file.path(verbose_dir, paste0(rule_filename, "_combined_per_chunk.png")), 
+           p_combined, width = combined_width, height = 12, dpi = 150, limitsize = FALSE)
+  }
+  
+  print(paste("Verbose plots saved to", verbose_dir))
+}
+
 main <- function() {
   parser <- ArgumentParser(description = "Create PNG plots and a summary TSV from Snakemake benchmark files.")
   parser$add_argument(
@@ -247,6 +390,11 @@ main <- function() {
     type = "character", 
     help = "Path for the output summary TSV file."
   )
+  parser$add_argument(
+    "--verbose",
+    action = "store_true",
+    help = "Generate detailed per-rule, per-chunk plots."
+  )
   
   args <- parser$parse_args()
 
@@ -261,6 +409,11 @@ main <- function() {
     
     # 3. Generate and save PNG plots
     save_plots(df, args$output_directory)
+    
+    # 4. Generate verbose plots if requested
+    if (args$verbose) {
+      save_verbose_plots(df, args$output_directory)
+    }
     
     print("Successfully generated all outputs.")
   } else {

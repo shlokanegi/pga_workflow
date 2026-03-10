@@ -20,8 +20,16 @@ graph_base_hg2: "/private/groups/cgl/hprc-graphs/hprc-v2.0-feb28/hprc-v2.0-mc-ch
 
 minparams: "k31.w50.W"
 chm13_ref: "/private/groups/migalab/references/CHM13/chm13v2.0.fa"
+chm13_noY_ref: "/private/groups/migalab/references/CHM13/chm13v2.0_noY.fa.gz"
+chm13_censat_bed: "/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/snarl_tree_builder_cpp/chm13v2.0.cenSat.v2.0.bed"
+
 HG002v101_ref: "/private/groups/migalab/kkyriaki/references/unziped/hg002v1.0.1.fasta"
 HG002v101_ref_index: "/private/groups/migalab/kkyriaki/references/unziped/hg002v1.0.1.fasta.fai"
+HG002v101_censat_bed: "/private/groups/migalab/shnegi/vg_anchors_project/references/hg002v1.0.1.cenSatv2.0.bed"
+
+HG002v1_1_ref: "/private/groups/migalab/kkyriaki/references/unziped/hg002v1.1.fasta"
+HG002v1_1_ref_index: "/private/groups/migalab/kkyriaki/references/unziped/hg002v1.1.fasta.fai"
+HG002v1_1_censat_bed: "/private/groups/migalab/shnegi/vg_anchors_project/references/hg002v1.1.cenSatv2.0.bed"
 
 MINIMAP:
   kmerSize: 17
@@ -38,7 +46,7 @@ HAPLOTYPE_SAMPLING:
   diploid_sampling: False
 
 ANALYSEPAF:
-  bin: "/private/groups/migalab/shnegi/vg_anchors_project/analyzePaf"
+  bin: "/private/groups/migalab/shnegi/vg_anchors_project/analyzePaf_paolo"
 
 DISPLAYPAF:
   bin: "/private/groups/migalab/shnegi/vg_anchors_project/DisplayPafAlignments"
@@ -48,14 +56,22 @@ SHASTA:
   # bin: "/private/groups/migalab/shnegi/vg_anchors_project/shasta_test"
   conf: "/private/groups/migalab/shnegi/vg_anchors_project/anchors.conf"
 
+SHASTA2:
+  bin: "/private/groups/migalab/shnegi/vg_anchors_project/shasta2"
+  conf: "/private/groups/migalab/shnegi/vg_anchors_project/ONT-diploid-40x-60kb-Q25-2026.01.14.conf"
+
 VG_ANCHORS:
   conf: "/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/vg_anchors_config.ini"
 
 CHUNK_POINT_FINDING:
   bin: "/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/snarl_tree_builder_cpp/chunk_point_finding"
   target_leaf_snarls: 80000
-  # tsv: "/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/snarl_tree_builder_cpp/chunk_points_t80k_m35k_v1000_NEW.tsv"
-  tsv: "/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/snarl_tree_builder_cpp/chunk_points_t80k_m35k_d50_D75_v1000_NEW.tsv"
+  # tsv: "/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/snarl_tree_builder_cpp/chunk_points_t80k_m35k_d50_D75_noCENT5000kb_v1000_NEW.tsv"
+  tsv: "/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/snarl_tree_builder_cpp/chunk_points_t80k_m35k_d50_D75_noCENT5000kb_v1000_test_skip10.tsv"
+
+HIC_DATA:
+  R1: "/private/groups/migalab/shnegi/vg_anchors_project/HIC_HG002/HG002.HiC_2_NovaSeq_rep1_run2_S1_L001_R1_001.fastq.gz"
+  R2: "/private/groups/migalab/shnegi/vg_anchors_project/HIC_HG002/HG002.HiC_2_NovaSeq_rep1_run2_S1_L001_R2_001.fastq.gz"
 
 TMPDIR: "/data/tmp"
 
@@ -68,20 +84,95 @@ USE_FULL_GRAPH: False             # If True, use full graph for anchor generatio
 RUN_DEBUGGING: False              # If True, generate all debugging output files (reliable snarls files, bandage debugging files, etc.)
 USE_SHASTA2: False
 RUN_REGIONAL_MODE: False
+RUN_SHASTA2: False
+RUN_SHASTA0: False
 RUN_HIFIASM: False
+RUN_HIFIASM_WITHOUT_EC: False
+RUN_HIFIASM_WITH_HIC_READS: False
 
 ## Workflow control flags
 ASSEMBLE_CHUNKS: True
 ASSEMBLE_ENTIRE_CHROMOSOME: False
 STITCH_CHUNKS_PER_CHROMOSOME: True
+REMOVE_CENSAT_ALIGNED_CONTIGS: True
+GENERATE_PSEUDOHAPLOTYPES: False
+RUN_GFASE: False
+
+## Workflow evaluation
+PERFORMANCE_EVALUATION: False
+
+## QC workflow
+RUN_QC_WF: False
+
+## Structural variants workflow
+RUN_HAPDIFF: False
+RUN_SNIFFLES: True
+RUN_CUTESV: True
+## Small variants workflow
+RUN_DIPCALL: False
+
+## Benchmarking
+RUN_BENCHMARKING: False
+RUN_SVEVAL: False
+SVEVAL:
+  eval: "geno" # 'call' for absence/presence, 'geno' if genotypes have to match
+
+REFERENCE: "CHM13"
+
+WHICH_TRUTH_SET_FOR_SVS: "GIAB_v5q_SVS"             # GIAB_CMRG_v1_SVS, GIAB_v0_6_Tier1
+WHICH_TRUTH_SET_FOR_SMALL_VARS: "GIAB_SMV_v4_2_1"
+
+CHM13:
+  FASTA: "/private/groups/migalab/references/CHM13/chm13v2.0.fa"
+  FASTA_noY: "/private/groups/migalab/references/CHM13/chm13v2.0_noY.fa.gz"
+  STRATIFICATION: "/private/groups/migalab/shnegi/vg_anchors_project/references/genome-stratifications/v3.6/CHM13@all"
+  SIMPREP_BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/chm13_simpleRepeats.bed"
+  CENSAT_BED: "/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/snarl_tree_builder_cpp/chm13v2.0.cenSat.v2.0.bed"
+  # TRF_BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/vntr_annotations/chm13.bed"
+  GIAB_v5q_SVS:
+    VCF: "/private/groups/migalab/shnegi/vg_anchors_project/references/NIST_HG002_v5.0q/HG002_CHM13v2.0_v5.0q_stvar.vcf.gz"
+    BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/NIST_HG002_v5.0q/HG002_CHM13v2.0_v5.0q_stvar.benchmark.bed"
+
+GRCh38:
+  # FASTA: "/private/groups/migalab/references/GRCh38/GRCh38.p14.genome.fa"     #this one has ALT seqs. Can't find the latest no_alt GRCh38.p14 reference
+  FASTA: "/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/results_hs/references/GCA_000001405.15_GRCh38_no_alt_analysis_set.fasta"
+  STRATIFICATION: "/private/groups/migalab/shnegi/vg_anchors_project/references/genome-stratifications/v3.6/GRCh38@all"
+  # TRF_BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/vntr_annotations/human_GRCh38_no_alt_analysis_set.trf.bed"
+  SIMPREP_BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/simpleRepeat_GRCh38.bed.gz"
+  GIAB_v5q_SVS:
+    VCF: "/private/groups/migalab/shnegi/vg_anchors_project/references/NIST_HG002_v5.0q/HG002_GRCh38_v5.0q_stvar.vcf.gz"
+    BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/NIST_HG002_v5.0q/HG002_GRCh38_v5.0q_stvar.benchmark.bed"
+  GIAB_CMRG_v1_SVS: 
+    VCF: "/private/groups/migalab/shnegi/vg_anchors_project/references/NIST_CMRG_SV_v1_GRCh38/HG002_GRCh38_CMRG_SV_v1.00.vcf.gz"
+    BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/NIST_CMRG_SV_v1_GRCh38/HG002_GRCh38_CMRG_SV_v1.00.bed"
+  GIAB_SMV_v4_2_1:
+    VCF: "/private/groups/migalab/shnegi/vg_anchors_project/references/NIST_HG002_GRCh38_1_22_v4.2.1/HG002_GRCh38_1_22_v4.2.1_benchmark.vcf.gz"
+    BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/NIST_HG002_GRCh38_1_22_v4.2.1/HG002_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed"
+
+GRCh37:
+  FASTA: "/private/groups/migalab/shnegi/vg_anchors_project/references/hs37d5.fa.gz"
+  FAI: "/private/groups/migalab/shnegi/vg_anchors_project/references/hs37d5.fa.gz.fai"
+  # TRF_BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/vntr_annotations/human_hs37d5.trf.bed"
+  GIAB_v0_6_Tier1:
+    VCF: "/private/groups/migalab/shnegi/vg_anchors_project/references/GIAB_v0_6_Tier1_HG002_on_GRCh37/HG002_SVs_Tier1_v0.6.vcf.gz"
+    BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/GIAB_v0_6_Tier1_HG002_on_GRCh37/HG002_SVs_Tier1_v0.6.bed"
+  GIAB_v0_6_Tier2:
+    VCF: "/private/groups/migalab/shnegi/vg_anchors_project/references/GIAB_v0_6_Tier1_HG002_on_GRCh37/HG002_SVs_Tier1_v0.6.vcf.gz"
+    BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/GIAB_v0_6_Tier1_HG002_on_GRCh37/HG002_SVs_Tier2_v0.6.bed"
+  GIAB_v0_6_Tier1_plus_Tier2:
+    VCF: "/private/groups/migalab/shnegi/vg_anchors_project/references/GIAB_v0_6_Tier1_HG002_on_GRCh37/HG002_SVs_Tier1_v0.6.vcf.gz"
+    BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/GIAB_v0_6_Tier1_HG002_on_GRCh37/HG002_SVs_Tier1plusTier2_v0.6.1.bed"
+
 
 slurm_extra: "--exclude=phoenix-[00-10,22-24]"
 exclusive_timing: true
 
 ####### WHOLE GENOME TESTS ########
-# region_id: "wgtest_10_all"
-# region_id: "wgtest_d1_D1_80k_v1000_a40"
-region_id: "wgtest_d50_D75_80k_v1000_a40"
+region_id: "wgtest_d50_D75_noCENT5000kb_80k_v1000_S10_a40_run2"
+# region_id: "wgtest_d50_D75_noCENT5000kb_80k_v1000_S10_a40"
+# region_id: "wgtest_d50_D75_noCENT5000kb_80k_v1000_a40_run2"
+# region_id: "wgtest_d50_D75_noCENT_80k_v1000_a40"
+# region_id: "wgtest_d50_D75_noCENT5000kb_80k_v1000_a40_entireCHR"
 # region_id: "testing"
 # region_id: "wgtest_80k_v80_a40"
 # region_id: "testing_errors"
@@ -93,6 +184,13 @@ region_id: "wgtest_d50_D75_80k_v1000_a40"
 
 
 ####### REGIONS TO ASSEMBLE ########
+# region:
+#   chromosome: "chr1"
+#   start: "35000000"
+#   end: "45000000"
+#   flank: 1000000
+# region_id: "chr1_35_45Mb"
+
 # region:
 #   chromosome: "chr13"
 #   start: "23500000"

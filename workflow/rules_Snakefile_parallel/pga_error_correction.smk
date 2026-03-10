@@ -713,7 +713,7 @@ rule extract_mat_pat_hg002_reference:
         mat_hg002_reference="results_hs/references/hg002_MAT.fa",
         pat_hg002_reference="results_hs/references/hg002_PAT.fa"
     input:
-        hg002_reference=config["HG002v101_ref"]
+        hg002_reference=config["HG002v1_1_ref"]
     shell:
         """
         seqtk subseq {input.hg002_reference} <(grep ">" {input.hg002_reference} | grep MATERNAL | sed 's/>//') > {output.mat_hg002_reference}
@@ -735,7 +735,7 @@ rule align_chromosome_assembly_to_chunked_reference_for_ec_reads:
         analyzePaf_bin=config["ANALYSEPAF"]["bin"],
         mat_hg002_reference="results_hs/references/hg002_MAT.fa",
         pat_hg002_reference="results_hs/references/hg002_PAT.fa",
-        hg002_reference=config["HG002v101_ref"],
+        hg002_reference=config["HG002v1_1_ref"],
         shasta_assembly_of_chromosome="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/ec/combined/{chromosome}/shasta/ShastaRun_{p_k_c}/Assembly.fasta"
     params:
         asm_preset=config["MINIMAP"]["asmPreset"]
@@ -807,7 +807,7 @@ if config.get("RUN_HIFIASM", False):
             bai="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_alignment/{sample_id}_r_utg_to_hg002_minimap_{asm_preset}.bam.bai",
             hifiasm_r_utg_fasta="results_hs/hs-{k}{ds}/{sample_id}/hifiasm/{sample_id}.bp.r_utg.fasta",
         params:
-            hg002_ref_index=config["HG002v101_ref_index"],
+            hg002_ref_index=config["HG002v1_1_ref_index"],
             asm_preset=config["MINIMAP"]["asmPreset"]
         benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/ec/combined/{chromosome}/extract_r_utg_hifiasm_chromosome_assembly_for_ec_reads_{asm_preset}.benchmark.txt"
         log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/ec/combined/{chromosome}/extract_r_utg_hifiasm_chromosome_assembly_for_ec_reads_{asm_preset}.log"
@@ -834,7 +834,7 @@ if config.get("RUN_HIFIASM", False):
             analyzePaf_bin=config["ANALYSEPAF"]["bin"],
             mat_hg002_reference="results_hs/references/hg002_MAT.fa",
             pat_hg002_reference="results_hs/references/hg002_PAT.fa",
-            hg002_reference=config["HG002v101_ref"],
+            hg002_reference=config["HG002v1_1_ref"],
             r_utg_hifiasm_chromosome_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/ec/combined/{chromosome}/hifiasm_assembly/{sample_id}.{asm_preset}.hifiasm.r_utg.chromosome.fasta"
         params:
             asm_preset=config["MINIMAP"]["asmPreset"]
@@ -996,7 +996,7 @@ if config.get("RUN_DEBUGGING") and config.get("RUN_REGIONAL_MODE"):
 # 		csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/ec/assembly_alignment/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.csv"
 # 	input:
 # 		analyzePaf_bin=config["ANALYSEPAF"]["bin"],
-# 		hg002_reference_chunked="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v101_ref"],
+# 		hg002_reference_chunked="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v1_1_ref"],
 # 		subregion_shasta_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/ec/shasta/ShastaRun/Assembly.fasta"
 # 	params:
 # 		asm_preset=config["MINIMAP"]["asmPreset"]
@@ -1051,7 +1051,7 @@ if config.get("RUN_REGIONAL_MODE"):
             hg002_reference_chunked_for_hifiasm="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/ec/hifiasm_assembly/hg002.chunked.{asm_preset}.for_hifiasm.fasta",
             coords_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/ec/hifiasm_assembly/hg002.chunked.{asm_preset}.for_hifiasm.coords.tsv"
         input:
-            hg002_reference=config["HG002v101_ref"],
+            hg002_reference=config["HG002v1_1_ref"],
             script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/chunk_hg002_reference_for_hifiasm_using_shasta_alignments.py",
             shasta_csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/ec/assembly_alignment/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.csv",
         params:

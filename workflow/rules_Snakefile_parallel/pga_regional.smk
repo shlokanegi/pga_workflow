@@ -622,7 +622,7 @@ rule run_shasta_assembly:
 # 		paf="results_hs/hs-{k}/{sample_id}/{region_id}/assembly_alignment/{sample_id}_{region_id}_shasta_to_hg002_minimap_{asm_preset}.paf"
 # 	input:
 # 		analyzePaf_bin=config["ANALYSEPAF"]["bin"],
-# 		hg002_reference=config["HG002v101_ref"],
+# 		hg002_reference=config["HG002v1_1_ref"],
 # 		subregion_shasta_assembly="results_hs/hs-{k}/{sample_id}/{region_id}/shasta/ShastaRun/Assembly.fasta"
 # 	params:
 # 		asm_preset=config["MINIMAP"]["asmPreset"]
@@ -734,7 +734,7 @@ rule align_assembly_to_chunked_reference:
 		csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.csv"
 	input:
 		analyzePaf_bin=config["ANALYSEPAF"]["bin"],
-		hg002_reference_chunked="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v101_ref"],
+		hg002_reference_chunked="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v1_1_ref"],
 		subregion_shasta_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/shasta/ShastaRun/Assembly.fasta"
 	params:
 		asm_preset=config["MINIMAP"]["asmPreset"]
@@ -786,7 +786,7 @@ rule chunk_hg002_reference_for_hifiasm_using_shasta_alignment_coordinates:
         hg002_reference_chunked_for_hifiasm="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/hifiasm_assembly/hg002.chunked.{asm_preset}.for_hifiasm.fasta",
         coords_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/hifiasm_assembly/hg002.chunked.{asm_preset}.for_hifiasm.coords.tsv"
     input:
-        hg002_reference=config["HG002v101_ref"],
+        hg002_reference=config["HG002v1_1_ref"],
         script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/chunk_hg002_reference_for_hifiasm_using_shasta_alignments.py",
         shasta_csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.csv",
     params:

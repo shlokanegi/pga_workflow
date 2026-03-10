@@ -1,0 +1,3 @@
+/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/pafAnalyzer/build/CMakeFiles/pafAnalyzer.dir
+/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/pafAnalyzer/build/CMakeFiles/edit_cache.dir
+/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/pafAnalyzer/build/CMakeFiles/rebuild_cache.dir

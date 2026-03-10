@@ -1,0 +1,427 @@
+# -------- hifiasm rules -------- #
+rule run_hifiasm_without_ec:
+    output:
+        hp1_gfa="results_hs/hs-{k}/{sample_id}/hifiasm_noEC/{sample_id}.bp.hap1.p_ctg.gfa",
+        hp2_gfa="results_hs/hs-{k}/{sample_id}/hifiasm_noEC/{sample_id}.bp.hap2.p_ctg.gfa"
+    input:
+        ont_r10_sequence="/private/groups/migalab/kkyriaki/experiments/data/GIAB_2025/HG002/{sample_id}/{sample_id}.fastq"
+    benchmark: "benchmarks/{sample_id}/hs-{k}/run_hifiasm_without_ec.benchmark.txt"
+    log: "logs/{sample_id}/hs-{k}/run_hifiasm_without_ec.log"
+    threads: 64
+    resources:
+        mem_mb=255000,
+        cores=64,
+        slurm_partition="long"
+    shell:
+        """
+        eval "$(micromamba shell hook --shell bash)"
+        # Run hifiasm
+        micromamba activate /private/home/kkyriaki/micromamba/envs/hifiasm_v0.25.0
+        hifiasm -t {threads} -o results_hs/hs-{wildcards.k}/{wildcards.sample_id}/hifiasm_noEC/{wildcards.sample_id} {input.ont_r10_sequence} > {log} 2>&1
+        """
+
+rule convert_gfa_to_fasta_without_ec:
+    output:
+        hp1_fasta="results_hs/hs-{k}/{sample_id}/hifiasm_noEC/{sample_id}.bp.hap1.p_ctg.fasta",
+        hp2_fasta="results_hs/hs-{k}/{sample_id}/hifiasm_noEC/{sample_id}.bp.hap2.p_ctg.fasta"
+    input:
+        hp1_gfa="results_hs/hs-{k}/{sample_id}/hifiasm_noEC/{sample_id}.bp.hap1.p_ctg.gfa",
+        hp2_gfa="results_hs/hs-{k}/{sample_id}/hifiasm_noEC/{sample_id}.bp.hap2.p_ctg.gfa"
+    benchmark: "benchmarks/{sample_id}/hs-{k}/convert_gfa_to_fasta_without_ec.benchmark.txt"
+    log: "logs/{sample_id}/hs-{k}/convert_gfa_to_fasta_without_ec.log"
+    resources:
+        mem_mb=8500,
+        slurm_partition="medium"
+    shell:
+        """
+        eval "$(micromamba shell hook --shell bash)"
+        # Convert gfa to fasta
+        micromamba activate /private/home/kkyriaki/micromamba/envs/gfatools
+        gfatools gfa2fa {input.hp1_gfa} > {output.hp1_fasta}
+        gfatools gfa2fa {input.hp2_gfa} > {output.hp2_fasta}
+        """
+
+rule combine_hifiasm_hap1_and_hap2_fastas_without_ec:
+    output:
+        hifiasm_assembly="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.hifiasm.fasta"
+    input:
+        hap1_fasta="results_hs/hs-{k}/{sample_id}/hifiasm_noEC/{sample_id}.bp.hap1.p_ctg.fasta",
+        hap2_fasta="results_hs/hs-{k}/{sample_id}/hifiasm_noEC/{sample_id}.bp.hap2.p_ctg.fasta"
+    resources:
+        mem_mb=lambda wildcards, input, attempt: get_mem_mb(input, buffer_factor=1.2, min_mb=1000),
+        slurm_partition="medium"
+    shell:
+        """
+        cat {input.hap1_fasta} {input.hap2_fasta} > {output.hifiasm_assembly}
+        """
+
+rule align_hifiasm_assembly_to_reference_without_ec:
+    output:
+        bam="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}_hifiasm_to_hg002_minimap_{asm_preset}.bam",
+        bai="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}_hifiasm_to_hg002_minimap_{asm_preset}.bam.bai"
+    input:
+        hg002_reference=config["HG002v1_1_ref"],
+        hifiasm_assembly="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.hifiasm.fasta"
+    params:
+        asm_preset=config["MINIMAP"]["asmPreset"]
+    benchmark: "benchmarks/{sample_id}/hs-{k}/align_hifiasm_assembly_to_reference_without_ec_{asm_preset}.benchmark.txt"
+    log: "logs/{sample_id}/hs-{k}/align_hifiasm_assembly_to_reference_without_ec_{asm_preset}.log"
+    threads: 64
+    resources:
+        mem_mb=54000,
+        slurm_partition="long",
+        cores=64
+    shell:
+        """
+        minimap2 -t {threads} -I 20G -ax {params.asm_preset} -K 1M --eqx --cs {input.hg002_reference} {input.hifiasm_assembly} | \
+            samtools sort -@ {threads} -o {output.bam} -
+        samtools index {output.bam}
+        """
+
+rule align_pseudohaplotype_hifiasm_assembly_to_reference_without_ec:
+    output:
+        both_haps_paf="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.hifiasm.both_haps.paf",
+        both_haps_bam="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.hifiasm.both_haps.bam"
+    input:
+        hg002_reference=config["HG002v1_1_ref"],
+        hifiasm_assembly="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.hifiasm.fasta"
+    benchmark: "benchmarks/{sample_id}/hs-{k}/align_pseudohaplotype_hifiasm_assembly_to_reference_without_ec.benchmark.txt"
+    log: "logs/{sample_id}/hs-{k}/align_pseudohaplotype_hifiasm_assembly_to_reference_without_ec.log"
+    threads: 64
+    resources:
+        mem_mb=54000,
+        cores=64,
+        slurm_partition="long"
+    shell:
+        """
+        echo "Aligning both haplotypes of hifiasm assembly to reference to generate PAF"
+        minimap2 -t {threads} -I 20G -cx asm10 -K 1M --eqx --cs {input.hg002_reference} {input.hifiasm_assembly} > {output.both_haps_paf}
+
+        echo "Aligning both haplotypes of hifiasm assembly to reference to generate BAM"
+        minimap2 -t {threads} -I 20G -ax asm10 -K 1M --eqx --cs {input.hg002_reference} {input.hifiasm_assembly} | \
+            samtools sort -@ {threads} -o {output.both_haps_bam} -
+        samtools index {output.both_haps_bam}
+        """
+
+rule get_pseudohaplotype_hifiasm_assembly_coverage_stats_without_ec:
+    output:
+        assembly_stats="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.hifiasm.both_haps_assembly_stats.tsv",
+        assembly_stats_both_strands="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.hifiasm.both_haps_assembly_stats_both_strands.tsv",
+        per_chrom_stats="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.hifiasm.both_haps_per_chrom.tsv",
+        per_chrom_stats_both_strands="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.hifiasm.both_haps_per_chrom_both_strands.tsv",
+        contig_details="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.hifiasm.both_haps_contig_details.tsv",
+        contig_details_both_strands="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.hifiasm.both_haps_contig_details_both_strands.tsv",
+    input:
+        script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/calculate_alignment_n50s_new.py",
+        both_haps_paf="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.hifiasm.both_haps.paf",
+        reference_fai=config["HG002v1_1_ref_index"],
+        censat_bed=config["HG002v1_1_censat_bed"],
+    params:
+        uncovered_bed_prefix="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.hifiasm.both_haps_uncovered",
+        uncovered_bed_prefix_both_strands="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.hifiasm.both_haps_uncovered_both_strands",
+        exclude_chroms="chrX,chrY,chrM",
+    benchmark: "benchmarks/{sample_id}/hs-{k}/get_pseudohaplotype_hifiasm_assembly_coverage_stats_without_ec.benchmark.txt"
+    log: "logs/{sample_id}/hs-{k}/get_pseudohaplotype_hifiasm_assembly_coverage_stats_without_ec.log"
+    resources:
+        mem_mb=1000,
+        cores=1,
+        slurm_partition="short"
+    shell:
+        """
+        python {input.script} \
+            {input.both_haps_paf} \
+            -o {output.assembly_stats} \
+            --reference-fai {input.reference_fai} \
+            --censat-bed {input.censat_bed} \
+            --exclude-chroms {params.exclude_chroms} \
+            --per-chrom-stats {output.per_chrom_stats} \
+            --uncovered-bed {params.uncovered_bed_prefix} \
+            --contig-details {output.contig_details} \
+            2> {log}
+        
+        python {input.script} \
+            {input.both_haps_paf} \
+            -o {output.assembly_stats_both_strands} \
+            --reference-fai {input.reference_fai} \
+            --censat-bed {input.censat_bed} \
+            --exclude-chroms {params.exclude_chroms} \
+            --per-chrom-stats {output.per_chrom_stats_both_strands} \
+            --uncovered-bed {params.uncovered_bed_prefix_both_strands} \
+            --contig-details {output.contig_details_both_strands} \
+            --both-strands \
+            2>> {log}
+        """
+
+
+
+#-------- hifiasm r_utg assembly rules --------#
+rule convert_r_utg_gfa_to_fasta_without_ec:
+    output:
+        r_utg_fasta="results_hs/hs-{k}/{sample_id}/hifiasm_noEC/{sample_id}.bp.r_utg.fasta"
+    benchmark: "benchmarks/{sample_id}/hs-{k}/convert_r_utg_gfa_to_fasta_without_ec.benchmark.txt"
+    log: "logs/{sample_id}/hs-{k}/convert_r_utg_gfa_to_fasta_without_ec.log"
+    resources:
+        mem_mb=8500,
+        slurm_partition="medium"
+    shell:
+        """
+        eval "$(micromamba shell hook --shell bash)"
+        # Convert gfa to fasta
+        micromamba activate /private/home/kkyriaki/micromamba/envs/gfatools
+        R_UTG_GFA=results_hs/hs-{wildcards.k}/{wildcards.sample_id}/hifiasm_noEC/{wildcards.sample_id}.bp.r_utg.gfa
+        gfatools gfa2fa $R_UTG_GFA > {output.r_utg_fasta}
+        """
+
+rule align_r_utg_hifiasm_assembly_to_reference_without_ec:
+    output:
+        r_utg_fasta_paf="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.bp.r_utg.fasta.paf",
+        bam="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}_r_utg_to_hg002_minimap_asm10.bam",
+        bai="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}_r_utg_to_hg002_minimap_asm10.bam.bai"
+    input:
+        hg002_reference=config["HG002v1_1_ref"],
+        r_utg_fasta="results_hs/hs-{k}/{sample_id}/hifiasm_noEC/{sample_id}.bp.r_utg.fasta"
+    benchmark: "benchmarks/{sample_id}/hs-{k}/align_r_utg_hifiasm_assembly_to_reference_without_ec.benchmark.txt"
+    log: "logs/{sample_id}/hs-{k}/align_r_utg_hifiasm_assembly_to_reference_without_ec.log"
+    threads: 128
+    resources:
+        mem_mb=100000,
+        cores=128,
+        slurm_partition="long"
+    shell:
+        """
+        # minimap
+        minimap2 -t {threads} -I 20G -cx asm10 -K 1M --eqx --cs {input.hg002_reference} {input.r_utg_fasta} > {output.r_utg_fasta_paf}
+
+        # Minimap
+        minimap2 -t {threads} -I 20G -ax asm10 -K 1M --eqx --cs {input.hg002_reference} {input.r_utg_fasta} | \
+            samtools sort -@ {threads} -o {output.bam} -
+        samtools index {output.bam}
+        """
+
+
+rule align_r_utg_hifiasm_assembly_to_reference_without_ec_stats_with_analysePaf:
+    output:
+        r_utg_paf_analysepaf_stats="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.bp.r_utg.fasta.paf_analysepaf_stats.tsv"
+    input:
+        hg002_reference=config["HG002v1_1_ref"],
+        r_utg_fasta_paf="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.bp.r_utg.fasta.paf",
+    benchmark: "benchmarks/{sample_id}/hs-{k}/align_r_utg_hifiasm_assembly_to_reference_without_ec_stats_with_analysePaf.benchmark.txt"
+    log: "logs/{sample_id}/hs-{k}/align_r_utg_hifiasm_assembly_to_reference_without_ec_stats_with_analysePaf.log"
+    resources:
+        mem_mb=10000,
+        cores=1,
+        slurm_partition="short"
+    shell:
+        """
+        # analysePaf
+        /private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/analysePaf/build/analyzePaf \
+            --input {input.r_utg_fasta_paf} \
+            --output {input.r_utg_fasta_paf}_analysepaf \
+            --pixelsPerMb 10 --minAlignmentQuality 1 --minAlignmentLength 0
+        """
+
+rule get_r_utg_hifiasm_noEC_assembly_coverage_stats:
+    output:
+        assembly_stats="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.bp.r_utg_assembly_stats.tsv",
+        assembly_stats_both_strands="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.bp.r_utg_assembly_stats_both_strands.tsv",
+        per_chrom_stats="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.bp.r_utg_per_chrom.tsv",
+        per_chrom_stats_both_strands="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.bp.r_utg_per_chrom_both_strands.tsv",
+        contig_details="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.bp.r_utg_contig_details.tsv",
+        contig_details_both_strands="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.bp.r_utg_contig_details_both_strands.tsv",
+    input:
+        script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/calculate_alignment_n50s_new.py",
+        r_utg_hifiasm_noEC_assembly_paf="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.bp.r_utg.fasta.paf",
+        reference_fai=config["HG002v1_1_ref_index"],
+        censat_bed=config["HG002v1_1_censat_bed"],
+    params:
+        uncovered_bed_prefix="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.bp.r_utg_uncovered",
+        uncovered_bed_prefix_both_strands="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.bp.r_utg_uncovered_both_strands",
+        exclude_chroms="chrX,chrY,chrM",
+    benchmark: "benchmarks/{sample_id}/hs-{k}/get_r_utg_hifiasm_noEC_assembly_coverage_stats.benchmark.txt"
+    log: "logs/{sample_id}/hs-{k}/get_r_utg_hifiasm_noEC_assembly_coverage_stats.log"
+    resources:
+        mem_mb=10000,
+        cores=1,
+        slurm_partition="medium"
+    shell:
+        """
+        python {input.script} \
+            {input.r_utg_hifiasm_noEC_assembly_paf} \
+            -o {output.assembly_stats} \
+            --reference-fai {input.reference_fai} \
+            --censat-bed {input.censat_bed} \
+            --exclude-chroms {params.exclude_chroms} \
+            --per-chrom-stats {output.per_chrom_stats} \
+            --uncovered-bed {params.uncovered_bed_prefix} \
+            --contig-details {output.contig_details} \
+            2> {log}
+        
+        python {input.script} \
+            {input.r_utg_hifiasm_noEC_assembly_paf} \
+            -o {output.assembly_stats_both_strands} \
+            --reference-fai {input.reference_fai} \
+            --censat-bed {input.censat_bed} \
+            --exclude-chroms {params.exclude_chroms} \
+            --per-chrom-stats {output.per_chrom_stats_both_strands} \
+            --uncovered-bed {params.uncovered_bed_prefix_both_strands} \
+            --contig-details {output.contig_details_both_strands} \
+            --both-strands \
+            2>> {log}
+        """
+
+
+rule align_r_utg_hifiasm_assembly_to_reference_without_ec_stats_with_pafAnalyzer:
+    output:
+        r_utg_paf_pafAnalyzer_csv="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.bp.r_utg.fasta.paf_pafAnalyzer.csv"
+    input:
+        pafAnalyzer_bin="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/pafAnalyzer/build/pafAnalyzer",
+        hg002_reference=config["HG002v1_1_ref"],
+        r_utg_fasta_paf="results_hs/hs-{k}/{sample_id}/hifiasm_alignment_noEC/{sample_id}.bp.r_utg.fasta.paf",
+    benchmark: "benchmarks/{sample_id}/hs-{k}/align_r_utg_hifiasm_assembly_to_reference_without_ec_stats_with_pafAnalyzer.benchmark.txt"
+    log: "logs/{sample_id}/hs-{k}/align_r_utg_hifiasm_assembly_to_reference_without_ec_stats_with_pafAnalyzer.log"
+    resources:
+        mem_mb=10000,
+        cores=1,
+        slurm_partition="short"
+    shell:
+        """
+        # analysePaf
+        {input.pafAnalyzer_bin} \
+            -i {input.r_utg_fasta_paf} \
+            -o {input.r_utg_fasta_paf}_pafAnalyzer \
+            --pixelsPerMb 10 > {log} 2>&1
+        """
+
+if config.get("RUN_HAPDIFF") and config.get("RUN_HIFIASM_WITHOUT_EC"):
+    rule run_hapdiff_with_hifiasm_without_ec_assembly:
+        output:
+            hapdiff_phased_vcf="results_hs/hs-{k}/{sample_id}/hifiasm_SVs_noEC/hapdiff_{reference}{trf_wc}/hapdiff_phased.vcf.gz"
+        input:
+            # These are hifiasm generate pseudo-haplotype assemblies
+            reference_path=get_reference_path(),
+            # trf_bed=get_reference_trf_bed_for_hapdiff(get_reference_name()),
+            hap1_fasta="results_hs/hs-{k}/{sample_id}/hifiasm_noEC/{sample_id}.bp.hap1.p_ctg.fasta",
+            hap2_fasta="results_hs/hs-{k}/{sample_id}/hifiasm_noEC/{sample_id}.bp.hap2.p_ctg.fasta"
+        params:
+            reference=get_reference_name(),
+            trf_wc=lambda wc: (f"_trf" if get_reference_trf_bed_for_hapdiff(wc.reference) else ""),
+            trf_string=lambda wc: (f"--tandem-repeats {get_reference_trf_bed_for_hapdiff(wc.reference)}" if get_reference_trf_bed_for_hapdiff(wc.reference) else ""),
+            hapdiff_output_dir="results_hs/hs-{k}/{sample_id}/hifiasm_SVs_noEC/hapdiff_{reference}{trf_wc}"
+        threads: 64
+        container: "docker://mkolmogo/hapdiff:0.9"
+        log: "logs/{sample_id}/hs-{k}/hapdiff_with_hifiasm_without_ec_assembly_{reference}{trf_wc}.log"
+        benchmark: "benchmarks/{sample_id}/hs-{k}/hapdiff_with_hifiasm_without_ec_assembly_{reference}{trf_wc}.benchmark.txt"
+        resources:
+            mem_mb=32000,
+            cores=64,
+            slurm_partition="medium"
+        shell:
+            """
+            hapdiff.py --reference {input.reference_path} {params.trf_string} --pat {input.hap1_fasta} --mat {input.hap2_fasta} --out-dir {params.hapdiff_output_dir} -t {threads} > {log} 2>&1
+            """
+
+    rule get_hapdiff_vcf_stats_with_hifiasm_without_ec_assembly:
+        output:
+            vcf_stats="results_hs/hs-{k}/{sample_id}/hifiasm_SVs_noEC/hapdiff_{reference}{trf_wc}/hapdiff_hifiasm_noEC_all_svs.tsv",
+            filtered_hifiasm_noEC_vcf="results_hs/hs-{k}/{sample_id}/hifiasm_SVs_noEC/hapdiff_{reference}{trf_wc}/hapdiff_hifiasm_noEC_PASS.vcf"
+        input:
+            reference_path=get_reference_path(),
+            sv_vcf_stats_script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/vcf_stats/sv_vcf_stats.py",
+            hapdiff_phased_vcf="results_hs/hs-{k}/{sample_id}/hifiasm_SVs_noEC/hapdiff_{reference}{trf_wc}/hapdiff_phased.vcf.gz"
+        params:
+            censat_bed=f"--censat-bed {config[get_reference_name()]['CENSAT_BED']}" if get_reference_name() == "CHM13" else "",
+            skip_chrs=f"--skip-chrs {','.join(SKIP_CHROMOSOMES)}" if len(SKIP_CHROMOSOMES) > 0 else "",
+            out_prefix="results_hs/hs-{k}/{sample_id}/hifiasm_SVs_noEC/hapdiff_{reference}{trf_wc}/hapdiff_hifiasm_noEC"
+        log: "logs/{sample_id}/hs-{k}/get_hapdiff_vcf_stats_with_hifiasm_without_ec_assembly_{reference}{trf_wc}.log"
+        benchmark: "benchmarks/{sample_id}/hs-{k}/get_hapdiff_vcf_stats_with_hifiasm_without_ec_assembly_{reference}{trf_wc}.benchmark.txt"
+        resources:
+            mem_mb=100,
+            cores=1,
+            slurm_partition="short"
+        shell:
+            """
+            hapdiff_out_dir=$(dirname {input.hapdiff_phased_vcf})
+            hapdiff_unphased_vcf="$hapdiff_out_dir/hapdiff_unphased.vcf.gz"
+
+            echo "Running SV VCF stats script..."
+            {input.sv_vcf_stats_script} "$hapdiff_unphased_vcf" --out-prefix {params.out_prefix} {params.censat_bed} {params.skip_chrs} > {log} 2>&1
+
+            echo "BGZipping and indexing filtered hapdiff VCF..."
+            bgzip -c {output.filtered_hifiasm_noEC_vcf} > {output.filtered_hifiasm_noEC_vcf}.gz
+            tabix -p vcf {output.filtered_hifiasm_noEC_vcf}.gz
+            """
+
+if config.get("RUN_DIPCALL") and config.get("RUN_HIFIASM"):
+    rule run_dipcall_with_hifiasm_without_ec_assembly:
+            ## Dipcall currently requires a PAR regions BED file for Male samples.
+            ## Dipcall uses the PAR BED file to distinguish what it needs to treat as Diploid region and what needs to be Haploid in sex-chromsomes.
+            ## In females (XX), it doesn't need a BED file since X is diploid
+            ## In males (XY), only the PAR regions will be treated as diploid
+            ## NOTE: I could find the CHM13 PAR coodinates, but leaving it for now. Will remove variants called in chrY later before benchmarking
+        output:
+            dipcall_vcf="results_hs/hs-{k}/{sample_id}/hifiasm_SMVs_noEC/dipcall_{reference}/dipcall_hifiasm_noEC.dip.vcf.gz"
+        input:
+            reference_path=get_reference_path(),
+            dipcall_kit_path="/private/groups/migalab/shnegi/apps/dipcall.kit",
+            hap1_fasta="results_hs/hs-{k}/{sample_id}/hifiasm_noEC/{sample_id}.bp.hap1.p_ctg.fasta",
+            hap2_fasta="results_hs/hs-{k}/{sample_id}/hifiasm_noEC/{sample_id}.bp.hap2.p_ctg.fasta"
+        params:
+            reference=get_reference_name(),
+            out_prefix="results_hs/hs-{k}/{sample_id}/hifiasm_SMVs_noEC/dipcall_{reference}/dipcall_hifiasm_noEC"
+        threads: 64
+        log: "logs/{sample_id}/hs-{k}/dipcall_with_hifiasm_without_ec_assembly_{reference}.log"
+        benchmark: "benchmarks/{sample_id}/hs-{k}/dipcall_with_hifiasm_without_ec_assembly_{reference}.benchmark.txt"
+        resources:
+            mem_mb=32000,
+            cores=64,
+            slurm_partition="medium"
+        shell:
+            """
+            # For CHM13, using the female command. For GRCh38, using the male command
+
+            if [[ {params.reference} == "CHM13" ]]; then
+                {input.dipcall_kit_path}/run-dipcall {params.out_prefix} {input.reference_path} {input.hap1_fasta} {input.hap2_fasta} > {params.out_prefix}.mak
+                make -j{threads} -f {params.out_prefix}.mak
+            
+            elif [[ {params.reference} == "GRCh38" ]]; then
+                {input.dipcall_kit_path}/run-dipcall -x {input.dipcall_kit_path}/hs38.PAR.bed {params.out_prefix} {input.reference_path} {input.hap1_fasta} {input.hap2_fasta} > {params.out_prefix}.mak
+                make -j{threads} -f {params.out_prefix}.mak
+            
+            else
+                echo "Reference genome not supported currently"
+                exit 1
+            fi
+            """
+
+    rule get_dipcall_vcf_stats_with_hifiasm_without_ec_assembly:
+        output:
+            vcf_stats="results_hs/hs-{k}/{sample_id}/hifiasm_SMVs_noEC/dipcall_{reference}/dipcall_hifiasm_noEC.norm_all_smallvars.tsv",
+            filtered_dipcall_vcf="results_hs/hs-{k}/{sample_id}/hifiasm_SMVs_noEC/dipcall_{reference}/dipcall_hifiasm_noEC.norm_PASS.vcf"
+        input:
+            dipcall_vcf_stats_script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/vcf_stats/dipcall_smvar_stats.py",
+            dipcall_vcf="results_hs/hs-{k}/{sample_id}/hifiasm_SMVs_noEC/dipcall_{reference}/dipcall_hifiasm_noEC.dip.vcf.gz"
+        params:
+            reference=get_reference_name(),
+            reference_path=get_reference_path(),
+            skip_chrs=f"--skip-chrs {','.join(SKIP_CHROMOSOMES)}" if len(SKIP_CHROMOSOMES) > 0 else "",
+            bp_threshold=50,
+            out_prefix="results_hs/hs-{k}/{sample_id}/hifiasm_SMVs_noEC/dipcall_{reference}/dipcall_hifiasm_noEC"
+        threads: 8
+        log: "logs/{sample_id}/hs-{k}/get_dipcall_vcf_stats_with_hifiasm_without_ec_assembly_{reference}.log"
+        benchmark: "benchmarks/{sample_id}/hs-{k}/get_dipcall_vcf_stats_with_hifiasm_without_ec_assembly_{reference}.benchmark.txt"
+        resources:
+            mem_mb=100,
+            cores=8,
+            slurm_partition="short"
+        shell:
+            """
+            ### normalise VCF
+            bcftools norm -f {params.reference_path} -m -any --check-ref x --threads {threads} -Ou {input.dipcall_vcf} | bcftools sort -Oz -o {params.out_prefix}.norm.vcf.gz
+            tabix -p vcf {params.out_prefix}.norm.vcf.gz
+
+            ### get the stats ###
+            {input.dipcall_vcf_stats_script} {params.out_prefix}.norm.vcf.gz --out-prefix {params.out_prefix}.norm --bp-threshold {params.bp_threshold} {params.skip_chrs} > {log} 2>&1
+
+            bgzip -c {output.filtered_dipcall_vcf} > {output.filtered_dipcall_vcf}.gz
+            tabix -p vcf {output.filtered_dipcall_vcf}.gz
+            """

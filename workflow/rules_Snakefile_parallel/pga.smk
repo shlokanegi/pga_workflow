@@ -29,10 +29,17 @@ def get_suffix_for_shastarun(shasta_conf):
 
 # Load chunk definitions from the TSV
 chunk_df = pd.read_csv(config["CHUNK_POINT_FINDING"]["tsv"], sep='\t')
-CHUNKS = list(map(str, chunk_df.index)) # A list of chunk IDs, e.g., ['0', '1', '2', ...]
+# CHUNKS = list(map(str, chunk_df.index)) # A list of chunk IDs, e.g., ['0', '1', '2', ...]
+# Filter out chunks on skipped chromosomes (chrX, chrY)
+chunk_df_chromosomes = chunk_df['path_name'].str.split('#').str[2]
+CHUNKS = list(map(str, chunk_df.index[~chunk_df_chromosomes.isin(SKIP_CHROMOSOMES)]))
 
 P_K_C = get_suffix_for_shastarun(shasta_conf=config["SHASTA"]["conf"])
-CHROMOSOMES = [f"chr{i}" for i in range(1, 23)] + ["chrX", "chrY", "chrM"]
+CHROMOSOMES = [f"chr{i}" for i in range(1, 23)] + ["chrX", "chrY"]
+AUTOSOMES = [f"chr{i}" for i in range(1, 23)]
+SKIP_CHROMOSOMES = ["chrX","chrY"]
+CHROMOSOMES_TO_STITCH = [c for c in CHROMOSOMES if c not in SKIP_CHROMOSOMES]
+# CHROMOSOMES = [f"chr{i}" for i in range(1, 23)] + ["chrX", "chrY", "chrM"]
 # CHROMOSOMES = ["chr3", "chr18", "chr20"]
 # CHROMOSOMES = ["chr1"]
 
@@ -404,15 +411,24 @@ if config.get("RUN_GBZ_QUERY", False):
         threads: 1
         priority: 10
         resources:
-            mem_mb=10000,
+            mem_mb=15000,
             query_slots=1,
-            disk_mb=10000,
+            disk_mb=15000,
             slurm_partition="short"
         shell:
             """
             set -exo pipefail
 
             echo "Querying the given interval to get the reads and subgraph..." > {log}
+
+            if [ -f {params.chunk_files_prefix}.subgraph.gaf ] && [ -f {params.chunk_files_prefix}.subgraph.pg.vg ] && [ -f {params.chunk_files_prefix}.subgraph.pg.dist ]; then
+                echo "Subgraph files already exist, skipping query..." >> {log}
+                rsync -av --progress {params.chunk_files_prefix}.subgraph.gaf {output.subgraph_gaf} 2>> {log}
+                rsync -av --progress {params.chunk_files_prefix}.subgraph.pg.vg {output.subgraph_pg_vg} 2>> {log}
+                rsync -av --progress {params.chunk_files_prefix}.subgraph.pg.dist {output.subgraph_pg_dist} 2>> {log}
+                touch {output.flag_for_query_done}
+                exit 0
+            fi
 
             query --context 0 --snarls --between {params.chain_bounds} \
                 --gaf-base {params.db_prefix}-alignments-combined.processed.sorted.gaf.db \
@@ -488,6 +504,8 @@ if config.get("RUN_GBZ_QUERY", False):
         rule anchor_generation_with_subgraph:
             output:
                 anchors="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/anchors/subgraph.anchors.json.extended.jsonl",
+                reliable="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/anchors/subgraph.anchors.json.reliable_snarls.tsv",
+                # reads_processed_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/anchors/subgraph.anchors.json.reads_processed.tsv",
                 chunked_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/{sample_id}.subregion.fasta"
             input:
                 vg_anchors_config=config["VG_ANCHORS"]["conf"],
@@ -497,22 +515,30 @@ if config.get("RUN_GBZ_QUERY", False):
                 subgraph_pg_dist="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/query/subgraph.pg.dist"
             threads: 5
             params:
+                output_all_files=config['RUN_DEBUGGING'],
                 processes=8,
                 chunk_files_prefix=lambda wildcards: config['TMPDIR'] + f"/{wildcards.sample_id}-{wildcards.k}{wildcards.ds}-{wildcards.region_id}-{wildcards.chunk_id}-query",
                 anchors_files_prefix=lambda wildcards: config['TMPDIR'] + f"/{wildcards.sample_id}-{wildcards.k}{wildcards.ds}-{wildcards.region_id}-{wildcards.chunk_id}-anchors-subgraph"
             benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/anchor_generation_with_subgraph.benchmark.txt"
             log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/anchor_generation_with_subgraph.log"
             resources:
-                mem_mb=50000,
-                disk_mb=50000,
+                mem_mb=20000,
+                disk_mb=20000,
                 slurm_partition="medium"
             shell:
                 """
                 set -exo pipefail
 
+                # Set LD_LIBRARY_PATH to use the correct libhandlegraph.so that has all required symbols
+                export LD_LIBRARY_PATH=/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/libbdsg/build/lib.linux-x86_64-cpython-310:$LD_LIBRARY_PATH
+
                 export VG_ANCHORS_DEBUG=1
                 export VG_ANCHORS_DEBUG_PORT=5681
-                export OUTPUT_ALL_FILES=""
+                if [ "{params.output_all_files}" = "True" ]; then
+                    export OUTPUT_ALL_FILES="yes"
+                else
+                    export OUTPUT_ALL_FILES=""
+                fi
 
                 echo "Chunking subregion fasta in tmpdir..." > {log}
                 rsync -av --progress {input.subgraph_gaf} {params.chunk_files_prefix}.subgraph.gaf 2>> {log}
@@ -526,6 +552,8 @@ if config.get("RUN_GBZ_QUERY", False):
                 vg-anchors --config {input.vg_anchors_config} build --graph {params.chunk_files_prefix}.subgraph.pg.vg --index {params.chunk_files_prefix}.subgraph.pg.dist \
                     --output-prefix {params.anchors_files_prefix} >> {log} 2>&1
 
+                chunk_id_dir="results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}"
+                
                 if [ -f {params.anchors_files_prefix}.pkl ]; then
                     echo "get anchors from gaf with subgraph..." >> {log}
                     $(which vg-anchors) --config {input.vg_anchors_config} get-anchors \
@@ -535,13 +563,13 @@ if config.get("RUN_GBZ_QUERY", False):
                         --alignment {params.chunk_files_prefix}.subgraph.gaf \
                         --fasta {params.chunk_files_prefix}.subregion.fasta \
                         --output {params.anchors_files_prefix}.anchors.json >> {log} 2>&1
-                    mkdir -p results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/anchors
+                    mkdir -p $chunk_id_dir/anchors
                 else
                     echo "No anchors file found, no anchors will be generated..." >> {log}
                 fi
                 
                 echo "Copying outputs to results directory..." >> {log}
-                mkdir -p results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/shasta
+                mkdir -p $chunk_id_dir/shasta
                 rsync -av --progress {params.chunk_files_prefix}.subregion.fasta {output.chunked_fasta} 2>> {log}
 
                 touch {output.anchors}
@@ -549,12 +577,16 @@ if config.get("RUN_GBZ_QUERY", False):
                 if [ -f {params.anchors_files_prefix}.anchors.json.extended.jsonl ]; then
                     if [ -z "${{OUTPUT_ALL_FILES}}" ]; then
                         rsync -av --progress {params.anchors_files_prefix}.anchors.json.extended.jsonl {output.anchors} 2>> {log}
+                        rsync -av --progress {params.anchors_files_prefix}.anchors.json.reliable_snarls.tsv {output.reliable} 2>> {log}
                     else
-                        rsync -av --progress {params.anchors_files_prefix}.anchors.json.extended.jsonl {output.anchors} 2>> {log}
-                        rsync -av --progress {params.anchors_files_prefix}.pkl results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/anchors/subgraph.pkl 2>> {log}
-                        rsync -av --progress {params.anchors_files_prefix}.forward_dict.csv results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/anchors/subgraph.forward_dict.csv 2>> {log}
-                        rsync -av --progress {params.anchors_files_prefix}.reverse_dict.csv results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/anchors/subgraph.reverse_dict.csv 2>> {log}
-                        rsync -av --progress {params.anchors_files_prefix}.anchors.json.subgraph.sizes.extended.tsv results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/anchors/subgraph.anchors.json.subgraph.sizes.extended.tsv 2>> {log}
+                        for f in {params.anchors_files_prefix}.anchors.json.*; do
+                            suffix="${{f##*.anchors.json.}}"
+                            rsync -av --progress "$f" "$chunk_id_dir/anchors/subgraph.anchors.json.$suffix"
+                        done 2>> {log}
+                        rsync -av --progress {params.anchors_files_prefix}.pkl $chunk_id_dir/anchors/subgraph.pkl 2>> {log}
+                        rsync -av --progress {params.anchors_files_prefix}.forward_dict.csv $chunk_id_dir/anchors/subgraph.forward_dict.csv 2>> {log}
+                        rsync -av --progress {params.anchors_files_prefix}.reverse_dict.csv $chunk_id_dir/anchors/subgraph.reverse_dict.csv 2>> {log}
+                        rsync -av --progress {params.anchors_files_prefix}.sizes.tsv $chunk_id_dir/anchors/subgraph.sizes.tsv 2>> {log}
                     fi
                 else
                     echo "No anchors file found, so skipping copying to results directory..." >> {log}
@@ -565,9 +597,40 @@ if config.get("RUN_GBZ_QUERY", False):
 
                 if [ -z "${{OUTPUT_ALL_FILES}}" ]; then
                     echo "Cleaning up query results..." >> {log}
-                    rm -rf results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/query/subgraph.* 2>> {log}
+                    rm -rf $chunk_id_dir/query/subgraph.* 2>> {log}
                 fi
                 """
+        
+        if config.get("RUN_DEBUGGING"):
+
+            rule get_reliable_snarl_stats_for_chunk:
+                output:
+                    reliable_snarl_stats_dir=directory("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/reliable_snarl_stats"),
+                    snarl_compatibility_fractions="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/reliable_snarl_stats/snarl_compatibility_fractions.tsv"
+                input:
+                    scripts_dir="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts",
+                    anchors="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/anchors/subgraph.anchors.json.extended.jsonl",
+                benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/get_reliable_snarl_stats_for_chunk.benchmark.txt"
+                log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/get_reliable_snarl_stats_for_chunk.log"
+                resources:
+                    mem_mb=1500,
+                    disk_mb=1500,
+                    slurm_partition="medium"
+                shell:
+                    """
+                    #------- Generate reliable snarl stats --------#
+                    output_dir=results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/reliable_snarl_stats
+                    reliable_snarls_tsv=results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/anchors/subgraph.anchors.json.reliable_snarls.tsv
+                    snarl_compatibility_json=results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/anchors/subgraph.anchors.json.snarl_compatibility.jsonl
+                    snarl_coverage_json=results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/anchors/subgraph.anchors.json.snarl_coverage.jsonl
+                    snarl_allelic_coverage_json=results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/anchors/subgraph.anchors.json.snarl_allelic_coverage.jsonl
+                    snarl_allelic_coverage_extended_json=results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/anchors/subgraph.anchors.json.snarl_allelic_coverage_extended.jsonl
+                    snarl_variant_type_json=results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/anchors/subgraph.anchors.json.snarl_variant_type.jsonl
+                    snarl_positions_tsv=results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/anchors/subgraph.sizes.tsv
+
+                    Rscript {input.scripts_dir}/reliable_snarl_stats_test.R $reliable_snarls_tsv $snarl_compatibility_json $snarl_coverage_json $snarl_allelic_coverage_json $snarl_allelic_coverage_extended_json $snarl_variant_type_json $snarl_positions_tsv $output_dir >> {log} 2>&1
+                    """
+            
 
         # if not config.get("USE_SHASTA2"):
             
@@ -662,7 +725,6 @@ else:
             gaf_index = "results_hs/alignment/hs-{k}{ds}/{sample_id}/alignments-combined.processed.sorted.gaf.gz.tbi"
         input:
             combined_gaf="results_hs/alignment/hs-{k}{ds}/{sample_id}/alignments-combined.processed.gaf"
-        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/sort_index_gaf.benchmark.txt"
         threads: 64
         shell:
             """
@@ -818,6 +880,30 @@ rule gate_all_queries_complete:
         echo "All queries completed at $(date)" > {output.all_queries_done}
         """
 
+#### reliability stats
+rule get_all_chunks_reliability_stats:
+    output:
+        all_chunks_reliability_stats=get_output_file_name_for_reliability_stats()
+    input:
+        scripts_dir="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts",
+        all_anchors=lambda wildcards: expand("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/anchors/subgraph.anchors.json.extended.jsonl",
+                                            k=wildcards.k, ds=wildcards.ds,
+                                            sample_id=wildcards.sample_id, region_id=wildcards.region_id,
+                                            chunk_id=CHUNKS)
+    params:
+        results_dir="results_hs/hs-{k}{ds}/{sample_id}/{region_id}"
+    benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/get_all_chunks_reliability_stats.benchmark.txt"
+    log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/get_all_chunks_reliability_stats.log"
+    resources:
+        mem_mb=10000,
+        cores=1,
+        slurm_partition="medium"
+    shell:
+        """
+        Rscript {input.scripts_dir}/reliability_scripts/get_reliability_counts_per_chunk.R {params.results_dir} {output.all_chunks_reliability_stats}
+        """
+
+
 # rule gate_all_anchors_complete:
 #     output:
 #         all_anchors_done="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/gates/all_anchors_done.txt"
@@ -835,7 +921,7 @@ rule gate_all_queries_complete:
 #         echo "All anchors completed at $(date)" > {output.all_anchors_done}
 #         """
 
-if config.get("ASSEMBLE_ENTIRE_CHROMOSOME"):
+if config.get("ASSEMBLE_CHUNKS") and config.get("ASSEMBLE_ENTIRE_CHROMOSOME"):
     rule create_combined_anchors_jsons:
         output:
             combined_jsons_created="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/gates/combined_jsons_created.txt"
@@ -868,7 +954,6 @@ if config.get("ASSEMBLE_ENTIRE_CHROMOSOME"):
             echo "Combined JSONs created at $(date)" > {output.combined_jsons_created}
             """
 
-
     rule run_shasta_assembly_per_chromosome:
         output: 
             shasta_assembly_of_chromosome="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/shasta/ShastaRun_{p_k_c}/Assembly.fasta"
@@ -879,12 +964,12 @@ if config.get("ASSEMBLE_ENTIRE_CHROMOSOME"):
             combined_jsons_created="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/gates/combined_jsons_created.txt"
         params:
             combined_anchors_dir=lambda wildcards: f"results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/combined"
-        threads: 128
+        threads: 64
         benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/run_shasta_assembly_per_chromosome_{p_k_c}.benchmark.txt"
         log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/run_shasta_assembly_per_chromosome_{p_k_c}.log"
         resources:
             mem_mb=900000,
-            cores=128,
+            cores=64,
             slurm_partition="medium"
         shell:
             """
@@ -906,7 +991,7 @@ if config.get("ASSEMBLE_ENTIRE_CHROMOSOME"):
             mat_hg002_reference="results_hs/references/hg002_MAT.fa",
             pat_hg002_reference="results_hs/references/hg002_PAT.fa"
         input:
-            hg002_reference=config["HG002v101_ref"]
+            hg002_reference=config["HG002v1_1_ref"]
         shell:
             """
             seqtk subseq {input.hg002_reference} <(grep ">" {input.hg002_reference} | grep MATERNAL | sed 's/>//') > {output.mat_hg002_reference}
@@ -928,7 +1013,7 @@ if config.get("ASSEMBLE_ENTIRE_CHROMOSOME"):
             analyzePaf_bin=config["ANALYSEPAF"]["bin"],
             mat_hg002_reference="results_hs/references/hg002_MAT.fa",
             pat_hg002_reference="results_hs/references/hg002_PAT.fa",
-            hg002_reference=config["HG002v101_ref"],
+            hg002_reference=config["HG002v1_1_ref"],
             shasta_assembly_of_chromosome="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/shasta/ShastaRun_{p_k_c}/Assembly.fasta"
         params:
             asm_preset=config["MINIMAP"]["asmPreset"]
@@ -985,10 +1070,28 @@ if config.get("ASSEMBLE_ENTIRE_CHROMOSOME"):
             """
             python {input.script} -j {params.anchors} -c {params.shasta_anchor_usage_stats} -t {output.anchor_types_tsv} -o {output.anchor_stats_tsv} > {log} 2>&1
             """
+            
+    rule combine_chromosome_gfas_into_one_gfa:
+        output:
+            gfa="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_assembly_{p_k_c}.gfa"
+        input:
+            chromosome_gfas=lambda wildcards: expand("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/shasta/ShastaRun_{p_k_c}/Assembly.gfa", 
+                                          k=wildcards.k, ds=wildcards.ds, sample_id=wildcards.sample_id, region_id=wildcards.region_id, p_k_c=wildcards.p_k_c, chromosome=CHROMOSOMES)
+        params:
+            chromosome_gfas_noSequence=lambda wildcards: expand("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/shasta/ShastaRun_{p_k_c}/Assembly-NoSequence.gfa", 
+                                          k=wildcards.k, ds=wildcards.ds, sample_id=wildcards.sample_id, region_id=wildcards.region_id, p_k_c=wildcards.p_k_c, chromosome=CHROMOSOMES)
+        shell:
+            """
+            echo "Combining chromosome GFA files into one GFA file..."
+            cat {input.chromosome_gfas} > {output.gfa}
 
+            echo "Combining chromosome GFA noSequence files into one GFA file..."
+            cat {params.chromosome_gfas_noSequence} > {output.gfa_noSequence}
+            """
 
 #### FOR CHUNKS #####
-if config.get("ASSEMBLE_CHUNKS"):
+if config.get("ASSEMBLE_CHUNKS") and not config.get("ASSEMBLE_ENTIRE_CHROMOSOME"):
+
     rule run_shasta_assembly:
         output: touch("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/ShastaRun_{p_k_c}/Assembly.fasta")
         input:
@@ -1001,8 +1104,8 @@ if config.get("ASSEMBLE_CHUNKS"):
         benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/run_shasta_assembly_{p_k_c}.benchmark.txt"
         log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/run_shasta_assembly_{p_k_c}.log"
         resources:
-            shasta_slots=1,
-            mem_mb=50000,
+            # shasta_slots=1,
+            mem_mb=12000,
             cores=16,
             slurm_partition="medium"
         shell:
@@ -1028,7 +1131,7 @@ if config.get("ASSEMBLE_CHUNKS"):
             csv=touch("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/assembly_alignment/{p_k_c}/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.csv")
         input:
             analyzePaf_bin=config["ANALYSEPAF"]["bin"],
-            hg002_reference_chunked="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v101_ref"],
+            hg002_reference_chunked="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v1_1_ref"],
             subregion_shasta_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/ShastaRun_{p_k_c}/Assembly.fasta"
         params:
             asm_preset=config["MINIMAP"]["asmPreset"]
@@ -1061,7 +1164,7 @@ if config.get("ASSEMBLE_CHUNKS"):
             bam="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/assembly_alignment/{p_k_c}/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.bam",
             bai="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/assembly_alignment/{p_k_c}/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.bai"
         input:
-            hg002_reference_chunked="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v101_ref"],
+            hg002_reference_chunked="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v1_1_ref"],
             subregion_shasta_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/ShastaRun_{p_k_c}/Assembly.fasta"
         benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/align_assembly_to_reference_get_bam_bai_{asm_preset}_{p_k_c}.benchmark.txt"
         log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/align_assembly_to_reference_get_bam_bai_{asm_preset}_{p_k_c}.log"
@@ -1213,7 +1316,7 @@ if config.get("RUN_REGIONAL_MODE"):
     # 		csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/assembly_alignment/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.csv"
     # 	input:
     # 		analyzePaf_bin=config["ANALYSEPAF"]["bin"],
-    # 		hg002_reference_chunked="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v101_ref"],
+    # 		hg002_reference_chunked="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v1_1_ref"],
     # 		subregion_shasta_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/ShastaRun/Assembly.fasta"
     # 	params:
     # 		asm_preset=config["MINIMAP"]["asmPreset"]
@@ -1270,7 +1373,7 @@ if config.get("RUN_REGIONAL_MODE"):
 #         bai="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_alignment/{sample_id}_hifiasm_to_hg002_minimap_{asm_preset}.bam.bai",
 #         hifiasm_fasta="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_alignment/{sample_id}.hifiasm.fasta",
 #     params:
-#         hg002_ref_index=config["HG002v101_ref_index"],
+#         hg002_ref_index=config["HG002v1_1_ref_index"],
 #         asm_preset=config["MINIMAP"]["asmPreset"]
 #     benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/extract_hifiasm_chromosome_assembly_{asm_preset}.benchmark.txt"
 #     log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/extract_hifiasm_chromosome_assembly_{asm_preset}.log"
@@ -1287,17 +1390,17 @@ if config.get("RUN_REGIONAL_MODE"):
 if config.get("RUN_HIFIASM"):
     rule extract_r_utg_hifiasm_chromosome_assembly:
         output:
-            r_utg_hifiasm_chromosome_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/hifiasm_assembly/{sample_id}.{asm_preset}.hifiasm.r_utg.chromosome.fasta"
+            r_utg_hifiasm_chromosome_assembly="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_chromosomes/{chromosome}/{sample_id}.{asm_preset}.hifiasm.r_utg.chromosome.fasta"
         input:
             script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/extract_subregion_contigs.py",
             bam="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_alignment/{sample_id}_r_utg_to_hg002_minimap_{asm_preset}.bam",
             bai="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_alignment/{sample_id}_r_utg_to_hg002_minimap_{asm_preset}.bam.bai",
             hifiasm_r_utg_fasta="results_hs/hs-{k}{ds}/{sample_id}/hifiasm/{sample_id}.bp.r_utg.fasta",
         params:
-            hg002_ref_index=config["HG002v101_ref_index"],
+            hg002_ref_index=config["HG002v1_1_ref_index"],
             asm_preset=config["MINIMAP"]["asmPreset"]
-        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/extract_r_utg_hifiasm_chromosome_assembly_{asm_preset}.benchmark.txt"
-        log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/extract_r_utg_hifiasm_chromosome_assembly_{asm_preset}.log"
+        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/hifiasm_chromosomes/{chromosome}/extract_r_utg_hifiasm_chromosome_assembly_{asm_preset}.benchmark.txt"
+        log: "logs/{sample_id}/hs-{k}{ds}/hifiasm_chromosomes/{chromosome}/extract_r_utg_hifiasm_chromosome_assembly_{asm_preset}.log"
         resources:
             mem_mb=30000,
             disk_mb=30000,
@@ -1309,24 +1412,57 @@ if config.get("RUN_HIFIASM"):
             python3 {input.script} {input.bam} {wildcards.chromosome} {input.hifiasm_r_utg_fasta} {output.r_utg_hifiasm_chromosome_assembly} {params.hg002_ref_index} > {log} 2>&1
             """
 
+    rule extract_r_utg_hifiasm_chromosome_assembly_gfa:
+        output:
+            r_utg_hifiasm_chromosome_assembly_gfa="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_chromosomes/{chromosome}/{sample_id}.{asm_preset}.hifiasm.r_utg.chromosome.gfa"
+        input:
+            r_utg_hifiasm_chromosome_assembly="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_chromosomes/{chromosome}/{sample_id}.{asm_preset}.hifiasm.r_utg.chromosome.fasta",
+            hifiasm_r_utg_gfa="results_hs/hs-{k}{ds}/{sample_id}/hifiasm/{sample_id}.bp.r_utg.gfa"
+        params:
+            asm_preset=config["MINIMAP"]["asmPreset"]
+        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/hifiasm_chromosomes/{chromosome}/extract_r_utg_hifiasm_chromosome_assembly_gfa_{asm_preset}.benchmark.txt"
+        log: "logs/{sample_id}/hs-{k}{ds}/hifiasm_chromosomes/{chromosome}/extract_r_utg_hifiasm_chromosome_assembly_gfa_{asm_preset}.log"
+        resources:
+            mem_mb=30000,
+            disk_mb=30000,
+            cores=1,
+            slurm_partition="medium"
+        shell:
+            """
+            echo "Extract contig names from chromosome-specific FASTA"
+            grep '^>' {input.r_utg_hifiasm_chromosome_assembly} | sed 's/^>//' | awk '{{print $1}}' > hifiasm_{wildcards.chromosome}_contig_ids.txt
+
+            echo "Extract segments (S lines) from GFA"
+            grep -F -f hifiasm_{wildcards.chromosome}_contig_ids.txt {input.hifiasm_r_utg_gfa} | grep '^S' > {output.r_utg_hifiasm_chromosome_assembly_gfa}
+
+            echo "Extract links (L lines) from GFA"
+            awk '
+            NR==FNR {{ ids[$1]=1; next }}
+            /^L/ {{
+                if (ids[$2] && ids[$4]) print
+            }}
+            ' hifiasm_{wildcards.chromosome}_contig_ids.txt {input.hifiasm_r_utg_gfa} >> {output.r_utg_hifiasm_chromosome_assembly_gfa}
+
+            """
+
     rule align_r_utg_hifiasm_chromosome_assembly_to_hg002_reference:
         output:
-            mat_paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_MAT_minimap_{asm_preset}.paf",
-            mat_csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_MAT_minimap_{asm_preset}.csv",
-            pat_paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_PAT_minimap_{asm_preset}.paf",
-            pat_csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_PAT_minimap_{asm_preset}.csv",
-            both_to_both_paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_minimap_{asm_preset}.paf",
-            both_to_both_csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_minimap_{asm_preset}.csv"
+            mat_paf="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_chromosomes/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_MAT_minimap_{asm_preset}.paf",
+            mat_csv="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_chromosomes/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_MAT_minimap_{asm_preset}.csv",
+            pat_paf="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_chromosomes/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_PAT_minimap_{asm_preset}.paf",
+            pat_csv="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_chromosomes/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_PAT_minimap_{asm_preset}.csv",
+            both_to_both_paf="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_chromosomes/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_minimap_{asm_preset}.paf",
+            both_to_both_csv="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_chromosomes/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_minimap_{asm_preset}.csv"
         input:
             analyzePaf_bin=config["ANALYSEPAF"]["bin"],
             mat_hg002_reference="results_hs/references/hg002_MAT.fa",
             pat_hg002_reference="results_hs/references/hg002_PAT.fa",
-            hg002_reference=config["HG002v101_ref"],
-            r_utg_hifiasm_chromosome_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/hifiasm_assembly/{sample_id}.{asm_preset}.hifiasm.r_utg.chromosome.fasta"
+            hg002_reference=config["HG002v1_1_ref"],
+            r_utg_hifiasm_chromosome_assembly="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_chromosomes/{chromosome}/{sample_id}.{asm_preset}.hifiasm.r_utg.chromosome.fasta"
         params:
             asm_preset=config["MINIMAP"]["asmPreset"]
-        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/align_r_utg_hifiasm_chromosome_assembly_to_hg002_reference_{asm_preset}.benchmark.txt"
-        log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/align_r_utg_hifiasm_chromosome_assembly_to_hg002_reference_{asm_preset}.log"
+        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/hifiasm_chromosomes/{chromosome}/align_r_utg_hifiasm_chromosome_assembly_to_hg002_reference_{asm_preset}.benchmark.txt"
+        log: "logs/{sample_id}/hs-{k}{ds}/hifiasm_chromosomes/{chromosome}/align_r_utg_hifiasm_chromosome_assembly_to_hg002_reference_{asm_preset}.log"
         threads: 16
         resources:
             mem_mb=30000,
@@ -1338,43 +1474,43 @@ if config.get("RUN_HIFIASM"):
             minimap2 -t {threads} -I 20G -cx {params.asm_preset} -K 1M --eqx --cs --secondary=no {input.mat_hg002_reference} {input.r_utg_hifiasm_chromosome_assembly} > {output.mat_paf}
             {input.analyzePaf_bin} \
                 --input {output.mat_paf} \
-                --output results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/combined/{wildcards.chromosome}/assembly_alignment/{wildcards.sample_id}_{wildcards.chromosome}_r_utg_hifiasm_chromosome_to_hg002_MAT_minimap_{wildcards.asm_preset} \
+                --output results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/hifiasm_chromosomes/{wildcards.chromosome}/assembly_alignment/{wildcards.sample_id}_{wildcards.chromosome}_r_utg_hifiasm_chromosome_to_hg002_MAT_minimap_{wildcards.asm_preset} \
                 --pixelsPerMb 30 --minAlignmentQuality 1 --minAlignmentLength 1 > {log} 2>&1
             
 
             minimap2 -t {threads} -I 20G -cx {params.asm_preset} -K 1M --eqx --cs --secondary=no {input.pat_hg002_reference} {input.r_utg_hifiasm_chromosome_assembly} > {output.pat_paf}
             {input.analyzePaf_bin} \
                 --input {output.pat_paf} \
-                --output results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/combined/{wildcards.chromosome}/assembly_alignment/{wildcards.sample_id}_{wildcards.chromosome}_r_utg_hifiasm_chromosome_to_hg002_PAT_minimap_{wildcards.asm_preset} \
+                --output results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/hifiasm_chromosomes/{wildcards.chromosome}/assembly_alignment/{wildcards.sample_id}_{wildcards.chromosome}_r_utg_hifiasm_chromosome_to_hg002_PAT_minimap_{wildcards.asm_preset} \
                 --pixelsPerMb 30 --minAlignmentQuality 1 --minAlignmentLength 1 >> {log} 2>&1
 
 
             minimap2 -t {threads} -I 20G -cx {params.asm_preset} -K 1M --eqx --cs --secondary=no {input.hg002_reference} {input.r_utg_hifiasm_chromosome_assembly} > {output.both_to_both_paf}
             {input.analyzePaf_bin} \
                 --input {output.both_to_both_paf} \
-                --output results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/combined/{wildcards.chromosome}/assembly_alignment/{wildcards.sample_id}_{wildcards.chromosome}_r_utg_hifiasm_chromosome_to_hg002_minimap_{wildcards.asm_preset} \
+                --output results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/hifiasm_chromosomes/{wildcards.chromosome}/assembly_alignment/{wildcards.sample_id}_{wildcards.chromosome}_r_utg_hifiasm_chromosome_to_hg002_minimap_{wildcards.asm_preset} \
                 --pixelsPerMb 30 --minAlignmentQuality 0 --minAlignmentLength 1 >> {log} 2>&1
             
             """
 
     rule recreate_hifiasm_r_utg_pafs_with_quality_aware_tiling:
         output:
-            ovlp_resolved_mat_paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/hifiasm_assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_MAT_minimap_{asm_preset}.ovlp_resolved.paf",
-            ovlp_resolved_mat_csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/hifiasm_assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_MAT_minimap_{asm_preset}.ovlp_resolved.csv",
-            ovlp_resolved_pat_paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/hifiasm_assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_PAT_minimap_{asm_preset}.ovlp_resolved.paf",
-            ovlp_resolved_pat_csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/hifiasm_assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_PAT_minimap_{asm_preset}.ovlp_resolved.csv",
-            ovlp_resolved_both_to_both_paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/hifiasm_assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_minimap_{asm_preset}.ovlp_resolved.paf",
-            ovlp_resolved_both_to_both_csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/hifiasm_assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_minimap_{asm_preset}.ovlp_resolved.csv"
+            ovlp_resolved_mat_paf="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_chromosomes/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_MAT_minimap_{asm_preset}.ovlp_resolved.paf",
+            ovlp_resolved_mat_csv="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_chromosomes/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_MAT_minimap_{asm_preset}.ovlp_resolved.csv",
+            ovlp_resolved_pat_paf="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_chromosomes/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_PAT_minimap_{asm_preset}.ovlp_resolved.paf",
+            ovlp_resolved_pat_csv="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_chromosomes/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_PAT_minimap_{asm_preset}.ovlp_resolved.csv",
+            ovlp_resolved_both_to_both_paf="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_chromosomes/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_minimap_{asm_preset}.ovlp_resolved.paf",
+            ovlp_resolved_both_to_both_csv="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_chromosomes/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_minimap_{asm_preset}.ovlp_resolved.csv"
         input:
             script = "/private/groups/migalab/shnegi/vg_anchors_project/PGA_accuracy_experiments/analysis_scripts/hifiasm_ovlp_resolver.py",
             analyzePaf_bin=config["ANALYSEPAF"]["bin"],
-            mat_paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_MAT_minimap_{asm_preset}.paf",
-            pat_paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_PAT_minimap_{asm_preset}.paf",
-            both_to_both_paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_minimap_{asm_preset}.paf"
+            mat_paf="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_chromosomes/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_MAT_minimap_{asm_preset}.paf",
+            pat_paf="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_chromosomes/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_PAT_minimap_{asm_preset}.paf",
+            both_to_both_paf="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_chromosomes/{chromosome}/assembly_alignment/{sample_id}_{chromosome}_r_utg_hifiasm_chromosome_to_hg002_minimap_{asm_preset}.paf"
         params:
             asm_preset=config["MINIMAP"]["asmPreset"]
-        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/recreate_hifiasm_r_utg_pafs_with_quality_aware_tiling_{asm_preset}.benchmark.txt"
-        log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/recreate_hifiasm_r_utg_pafs_with_quality_aware_tiling_{asm_preset}.log"
+        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/hifiasm_chromosomes/{chromosome}/recreate_hifiasm_r_utg_pafs_with_quality_aware_tiling_{asm_preset}.benchmark.txt"
+        log: "logs/{sample_id}/hs-{k}{ds}/hifiasm_chromosomes/{chromosome}/recreate_hifiasm_r_utg_pafs_with_quality_aware_tiling_{asm_preset}.log"
         resources:
             mem_mb=5000,
             disk_mb=5000,
@@ -1385,21 +1521,21 @@ if config.get("RUN_HIFIASM"):
             python {input.script} {input.mat_paf} > {output.ovlp_resolved_mat_paf}
             {input.analyzePaf_bin} \
                 --input {output.ovlp_resolved_mat_paf} \
-                --output results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/combined/{wildcards.chromosome}/hifiasm_assembly_alignment/{wildcards.sample_id}_{wildcards.chromosome}_r_utg_hifiasm_chromosome_to_hg002_MAT_minimap_{wildcards.asm_preset}.ovlp_resolved \
+                --output results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/hifiasm_chromosomes/{wildcards.chromosome}/assembly_alignment/{wildcards.sample_id}_{wildcards.chromosome}_r_utg_hifiasm_chromosome_to_hg002_MAT_minimap_{wildcards.asm_preset}.ovlp_resolved \
                 --pixelsPerMb 30 --minAlignmentQuality 1 --minAlignmentLength 1 > {log} 2>&1
             
 
             python {input.script} {input.pat_paf} > {output.ovlp_resolved_pat_paf}
             {input.analyzePaf_bin} \
                 --input {output.ovlp_resolved_pat_paf} \
-                --output results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/combined/{wildcards.chromosome}/hifiasm_assembly_alignment/{wildcards.sample_id}_{wildcards.chromosome}_r_utg_hifiasm_chromosome_to_hg002_PAT_minimap_{wildcards.asm_preset}.ovlp_resolved \
+                --output results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/hifiasm_chromosomes/{wildcards.chromosome}/assembly_alignment/{wildcards.sample_id}_{wildcards.chromosome}_r_utg_hifiasm_chromosome_to_hg002_PAT_minimap_{wildcards.asm_preset}.ovlp_resolved \
                 --pixelsPerMb 30 --minAlignmentQuality 1 --minAlignmentLength 1 >> {log} 2>&1
 
 
             python {input.script} {input.both_to_both_paf} > {output.ovlp_resolved_both_to_both_paf}
             {input.analyzePaf_bin} \
                 --input {output.ovlp_resolved_both_to_both_paf} \
-                --output results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/combined/{wildcards.chromosome}/hifiasm_assembly_alignment/{wildcards.sample_id}_{wildcards.chromosome}_r_utg_hifiasm_chromosome_to_hg002_minimap_{wildcards.asm_preset}.ovlp_resolved \
+                --output results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/hifiasm_chromosomes/{wildcards.chromosome}/assembly_alignment/{wildcards.sample_id}_{wildcards.chromosome}_r_utg_hifiasm_chromosome_to_hg002_minimap_{wildcards.asm_preset}.ovlp_resolved \
                 --pixelsPerMb 30 --minAlignmentQuality 0 --minAlignmentLength 1 >> {log} 2>&1
             
             """
@@ -1413,7 +1549,7 @@ if config.get("RUN_REGIONAL_MODE"):
             hg002_reference_chunked_for_hifiasm="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/hifiasm_assembly/hg002.chunked.{asm_preset}.for_hifiasm.fasta",
             coords_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/hifiasm_assembly/hg002.chunked.{asm_preset}.for_hifiasm.coords.tsv"
         input:
-            hg002_reference=config["HG002v101_ref"],
+            hg002_reference=config["HG002v1_1_ref"],
             script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/chunk_hg002_reference_for_hifiasm_using_shasta_alignments.py",
             shasta_csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/assembly_alignment/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.csv",
         params:
