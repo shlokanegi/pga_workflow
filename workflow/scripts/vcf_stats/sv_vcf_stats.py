@@ -8,7 +8,7 @@ import pandas as pd
 from collections import defaultdict
 
 class BedRegions:
-    def __init__(self, bed_file):
+    def __init__(self, bed_file, censat_flank=0):
         self.regions = defaultdict(list)
         self.enabled = False
         if bed_file is None:
@@ -25,6 +25,9 @@ class BedRegions:
                     chrom, start, end = fields[0], fields[1], fields[2]
                     try:
                         start, end = int(start), int(end)
+                        # add flanks to the regions
+                        start -= censat_flank
+                        end += censat_flank
                         self.regions[chrom].append((start, end))
                     except ValueError:
                         continue
@@ -108,17 +111,18 @@ def classify_gt(gt):
     else:
         return "HET"
 
-def determine_region(sv, censat, skip_chrs, min_sv_len):
+def determine_region(sv, censat, censat_flank, skip_chrs, min_sv_len, disable_genotype_filter=False):
     """
     Determine if variant should be filtered.
     Returns "PASS" if variant passes all filters, otherwise returns reason(s) for filtering.
     """
     reasons = []
     
-    # 1. Check Genotype (Must not be 0/0 or ./.)
-    gt_class = classify_gt(sv['gt'])
-    if gt_class is None:
-        reasons.append("LowQualGT")
+    # 1. Check Genotype (Must not be 0/0 or ./.), unless explicitly disabled
+    if not disable_genotype_filter:
+        gt_class = classify_gt(sv['gt'])
+        if gt_class is None:
+            reasons.append("LowQualGT")
 
     # 2. Check SV Length (Must be >= min_sv_len)
     if sv['svlen'] < min_sv_len and sv['svtype'] != "BND":
@@ -285,17 +289,20 @@ def plot_sv_lengths_mirror(all_svs, out_prefix, min_sv_len):
     print(f"Plot saved to {out_file}")
     plt.close()
 
-def main(vcf_file, out_prefix, censat_bed, skip_chrs, min_sv_len):
+def main(vcf_file, out_prefix, censat_bed, censat_flank, skip_chrs, min_sv_len, disable_genotype_filter):
     # Parse skip chromosomes
     skip_chrs_set = set(skip_chrs.split(",")) if skip_chrs else set()
     
     # Initialize cenSat regions (will be disabled if bed_file is None)
-    censat = BedRegions(censat_bed)
+    censat = BedRegions(censat_bed, censat_flank)
     
     # Print filtering configuration
     print("\n=== Filtering Configuration ===")
     print(f"Min SV Length: {min_sv_len}bp")
-    print(f"Genotype Filter: Remove 0/0 and ./.")
+    if disable_genotype_filter:
+        print("Genotype Filter: DISABLED")
+    else:
+        print("Genotype Filter: Remove 0/0 and ./.")
     print(f"Genotype Format: Converting phased (|) to unphased sorted (/)")
     if skip_chrs_set:
         print(f"Skipping chromosomes: {', '.join(sorted(skip_chrs_set))} (and related contigs e.g. chrX_*)")
@@ -311,7 +318,14 @@ def main(vcf_file, out_prefix, censat_bed, skip_chrs, min_sv_len):
     print("Parsing VCF...")
     all_svs = []
     for sv in parse_vcf(vcf_file):
-        sv['region'] = determine_region(sv, censat, skip_chrs_set, min_sv_len)
+        sv['region'] = determine_region(
+            sv,
+            censat,
+            censat_flank,
+            skip_chrs_set,
+            min_sv_len,
+            disable_genotype_filter=disable_genotype_filter,
+        )
         all_svs.append(sv)
     print(f"Parsed {len(all_svs)} SVs.")
     
@@ -339,7 +353,17 @@ if __name__ == "__main__":
     parser.add_argument("vcf", help="Input VCF file (can be gzipped)")
     parser.add_argument("--out-prefix", required=True, help="Output prefix")
     parser.add_argument("--censat-bed", default=None, help="BED file of cenSat regions (optional)")
+    parser.add_argument("--censat-flank", type=int, default=0, help="Flank size to add to cenSat regions (optional)")
     parser.add_argument("--skip-chrs", default=None, help="Comma-separated chromosomes to skip (optional)")
     parser.add_argument("--min-sv-len", type=int, default=0, help="Minimum SV length to keep (default: 0bp, no filtering)")
+    parser.add_argument("--disable-genotype-filter", action="store_true", help="Disable genotype filtering (keep 0/0 and ./. calls)")
     args = parser.parse_args()
-    main(args.vcf, args.out_prefix, args.censat_bed, args.skip_chrs, args.min_sv_len)
+    main(
+        args.vcf,
+        args.out_prefix,
+        args.censat_bed,
+        args.censat_flank,
+        args.skip_chrs,
+        args.min_sv_len,
+        args.disable_genotype_filter,
+    )

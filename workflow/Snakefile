@@ -2,6 +2,7 @@
 
 import configparser
 from datetime import datetime
+import re
 
 # --- CONFIGURATION SETUP ---
 SAMPLE_IDS = config['SAMPLE_IDS']
@@ -25,149 +26,43 @@ RUN_HAPDIFF = config.get("RUN_HAPDIFF", False)
 RUN_DIPCALL = config.get("RUN_DIPCALL", False)
 RUN_SNIFFLES = config.get("RUN_SNIFFLES", False)
 
-
 # Workflow setup
 run_mode = config.get("RUN_MODE", "positive_control_only")
 read_type = config.get("READ_TYPE", "raw")
 
-SKIP_CHROMOSOMES = ["chrX", "chrY"]
+SKIP_CHROMOSOMES = config.get("SKIP_CHROMOSOMES") or []
 
 wildcard_constraints:
     region_id=REGION_ID,
-    sample_id=r"PAW.*",
+    sample_id="|".join(re.escape(s) for s in SAMPLE_IDS),
     asm_preset=r"asm[0-9]+",
     k=r"[0-9]+",
     ds=r"(ds)?",
 	reference=r"GRCh38|CHM13|GRCh37",
+	bed_suffix=r"_bed|",
 	trf_wc=r"_trf|"  # Either "_trf" or empty string ""
 
-## Functions for shasta2 de novo
-def construct_shasta2_params_str_from_config():
-    """
-    Construct the Shasta2 parameters string from the config
-    Parameters:
-        k, marker-density (p), min-anchor-coverage (c), max-anchor-coverage (C)
-    """
-    shasta2_conf_file = config["SHASTA2"]["conf"]
-    with open(shasta2_conf_file, "r") as f:
-        for line in f:
-            if line.startswith("k = "):
-                k = int(line.split(" = ")[1].strip())
-            if line.startswith("marker-density = "):
-                p = float(line.split(" = ")[1].strip())
-            if line.startswith("min-anchor-coverage = "):
-                c = int(line.split(" = ")[1].strip())
-            if line.startswith("max-anchor-coverage = "):
-                C = int(line.split(" = ")[1].strip())
-    return f"k{k}_p{p}_c{c}_C{C}"
-
-## For reliability stats
-def get_output_file_name_for_reliability_stats():
-	"""Get the output file name for the reliability stats"""
-	vg_anchors_conf_file = config["VG_ANCHORS"]["conf"]
-	with open(vg_anchors_conf_file, "r") as f:
-		for line in f:
-			if line.startswith("MIN_READS_FOR_PARTITION_COMPATIBILITY = "):
-				partition_allele_cov_threshold = line.split(" = ")[1].strip()
-			if line.startswith("ENABLE_PROBABILISTIC_RELIABILITY_CHECKING = "):
-				M1_selected = line.split(" = ")[1].strip() == "True"
-			if line.startswith("ENABLE_REFINED_PROBABILISTIC_RELIABILITY_CHECKING = "):
-				M2_selected = line.split(" = ")[1].strip() == "True"
-			if line.startswith("INVERSE_THRESHOLD = "):
-				inverse_threshold = float(line.split(" = ")[1].strip())
-			if line.startswith("ENABLE_BINOMIAL_RELIABILITY_CHECKING = "):
-				M3_selected = line.split(" = ")[1].strip() == "True"
-			if line.startswith("BINOMIAL_PVALUE_THRESHOLD = "):
-				binomial_pvalue_threshold = line.split(" = ")[1].strip()
-			if line.startswith("ALLELE_SKEW_PVALUE_THRESHOLD = "):
-				allele_skew_pvalue_threshold = line.split(" = ")[1].strip()
-
-	# Format inverse_threshold in compact scientific notation (e.g. 1e9 instead of 1000000000.0)
-	mantissa, exp = f"{inverse_threshold:.0e}".split("e")
-	it_str = f"{mantissa}e{int(exp)}"
-
-	if M1_selected:
-		suffix = f"M1_IT_{it_str}"
-	elif M2_selected:
-		suffix = f"M2_IT_{it_str}"
-	elif M3_selected:
-		suffix = f"M3_P_{binomial_pvalue_threshold}_S_{allele_skew_pvalue_threshold}"
-	else:
-		suffix = f"HEUR_cov{partition_allele_cov_threshold}"
-
-	return f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/reliable_snarl_stats/anchors_reliability_{suffix}.tsv"
-
-## For benchmarking analysis
-def get_reference_path():
-    """Get the path to the reference genome"""
-    reference_genome = config.get("REFERENCE")
-    return config[reference_genome]['FASTA']
-def get_reference_name():
-    """Get the name of the reference genome"""
-    reference_genome = config.get("REFERENCE")
-    return reference_genome
-def get_reference_giab_stratification_dir():
-	"""Get the path to the GIAB stratification directory"""
-	reference_genome = config.get("REFERENCE")
-	return config[reference_genome]["STRATIFICATION"]
-def get_reference_trf_bed_for_hapdiff(reference):
-	"""Get the path to the TRF BED file (with VNTR annotations) for hapdiff"""
-	reference_genome = config.get("REFERENCE")
-	return config.get(reference_genome, {}).get("TRF_BED", None)
-
-def get_truth_set_path(reference, variant_class):
-	"""Get the path to the truth set VCF based on the reference genome and the truth set name"""
-	if variant_class == "sv":
-		which_truth_set = config.get("WHICH_TRUTH_SET_FOR_SVS")
-	else:
-		which_truth_set = config.get("WHICH_TRUTH_SET_FOR_SMALL_VARS")
-	
-	truth_set_path = config[reference][which_truth_set]["VCF"]
-
-	if variant_class == "sv":  # >= 50bps
-		if reference == "CHM13":
-			return f"{truth_set_path.replace('.vcf.gz', '')}.50bps.nocensat.vcf.gz"
-		elif reference == "GRCh38":
-			return f"{truth_set_path.replace('.vcf.gz', '')}.50bps.vcf.gz"
-		elif reference == "GRCh37":
-			return f"{truth_set_path.replace('.vcf.gz', '')}.skip_chrs.vcf.gz"
-		else:
-			return truth_set_path
-	else: # small variants < 50bps
-		if reference == "CHM13":
-			return f"{truth_set_path.replace('.vcf.gz', '')}.smvars.nocensat.vcf.gz"
-		elif reference == "GRCh38":
-			return f"{truth_set_path.replace('.vcf.gz', '')}.smvars.vcf.gz"
-		else:
-			return truth_set_path
-
-def get_truth_set_bed(reference, variant_class):
-	"""
-	Get the path to the truth set BED.
-	Return None if no BED file is provided.
-	"""
-	if variant_class == "sv":
-		which_truth_set = config.get("WHICH_TRUTH_SET_FOR_SVS")
-	else:
-		which_truth_set = config.get("WHICH_TRUTH_SET_FOR_SMALL_VARS")
-	ref_cfg = config.get(reference, {}).get(which_truth_set, {})
-	return ref_cfg.get("BED", None)
+include: "rules_Snakefile_parallel/helpers.smk"
 
 # Compute bed suffix for benchmarking output filenames:
 # "_bed" when a truth set BED region is configured, "" for whole-genome
 _sv_truth_bed = get_truth_set_bed(reference=config.get("REFERENCE", ""), variant_class="sv") if config.get("REFERENCE") and config.get("WHICH_TRUTH_SET_FOR_SVS") else None
 BED_SUFFIX = "_bed" if _sv_truth_bed else ""
-
-def get_truth_set_name(variant_class):
-	"""Get the name of the truth set"""
-	if variant_class == "sv":
-		return config.get("WHICH_TRUTH_SET_FOR_SVS")
-	else:
-		return config.get("WHICH_TRUTH_SET_FOR_SMALL_VARS")
+# Directory suffix for benchmarking outputs when censat flanks are used
+CENSAT_FLANK_DIR_SUFFIX = _censat_flank_suffix()  # e.g. "_censatF_5000" or ""
+BENCHMARK_REGION_NAME = config.get("BENCHMARK_REGION_NAME", "")
+# Safe suffix to distinguish custom-bed benchmarking outputs (used by sv_comparison.smk).
+BENCHMARK_REGION_SUFFIX = (
+	f"_{re.sub(r'[^A-Za-z0-9_.-]+', '_', str(BENCHMARK_REGION_NAME)).strip('_')}"
+	if BENCHMARK_REGION_NAME else ""
+)
 
 include: "rules_Snakefile_parallel/resources.smk"
 
 
+
+if config.get("RUN_DOWNSAMPLE_READS"):
+	include: "rules_Snakefile_parallel/downsample_reads.smk"
 
 if RUN_HIFIASM_WITHOUT_EC:
 	include: "rules_Snakefile_parallel/hifiasm_without_ec.smk"
@@ -207,10 +102,17 @@ else:
 			print(f"INFO: READ_TYPE is '{read_type}'. Collecting only raw targets from regional PGA workflow.")
 			include: "rules_Snakefile_parallel/final_targets/raw_regional.smk"
 			include: "rules_Snakefile_parallel/pga_regional.smk"
+			if config.get("RUN_DIPGENIE"):
+				include: "rules_Snakefile_parallel/dipgenie.smk"
+			if config.get("RUN_VG_HAPLOTYPES"):
+				include: "rules_Snakefile_parallel/vg_haplotypes.smk"
+			if config.get("RUN_BENCHMARKING"):
+				include: "rules_Snakefile_parallel/benchmarking_regional.smk"
 		else:
 			## Run whole genome PGA workflow
 			print(f"INFO: READ_TYPE is '{read_type}'. Collecting only raw targets from PGA workflow.")
 			include: "rules_Snakefile_parallel/final_targets/raw.smk"
+			include: "rules_Snakefile_parallel/pga_chunking.smk"
 			include: "rules_Snakefile_parallel/pga.smk"
 			# Stitching assemblies
 			if config.get('STITCH_CHUNKS_PER_CHROMOSOME', False):
@@ -236,6 +138,11 @@ else:
 			# Benchmarking with hifiasm
 			if RUN_BENCHMARKING:
 				include: "rules_Snakefile_parallel/benchmarking/q_plots.smk"
+
+			# Investigation / debugging outputs (anchor annotations, tubemap chunks)
+			if config.get("RUN_INVESTIGATIONS"):
+				# include: "rules_Snakefile_parallel/investigations/anchors.smk"
+				include: "rules_Snakefile_parallel/investigations/tubemap.smk"
 
 
 rule all:
@@ -268,7 +175,7 @@ rule align_reads_to_linear_reference:
             alignment_bam = "results_hs/alignment_{reference}/{sample_id}/{sample_id}_to_{reference}_minimap.bam",
             alignment_bam_idx = "results_hs/alignment_{reference}/{sample_id}/{sample_id}_to_{reference}_minimap.bam.bai"
         input:
-            fastq="/private/groups/migalab/kkyriaki/experiments/data/GIAB_2025/HG002/{sample_id}/{sample_id}.fastq",
+            fastq=get_ont_r10_fastq,
             reference_path=get_reference_path(),
         params:
             reference=get_reference_name(),
@@ -292,7 +199,7 @@ rule align_reads_to_hg002_reference:
 		alignment_bam = "results_hs/alignment_hg002v1_1/{sample_id}/{sample_id}_to_HG002_minimap.bam",
 		alignment_bam_idx = "results_hs/alignment_hg002v1_1/{sample_id}/{sample_id}_to_HG002_minimap.bam.bai"
 	input:
-		fastq="/private/groups/migalab/kkyriaki/experiments/data/GIAB_2025/HG002/{sample_id}/{sample_id}.fastq",
+		fastq=get_ont_r10_fastq,
 		reference_path=config["HG002v1_1_ref"]
 	params:
 		mapMode="map-ont",

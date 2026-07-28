@@ -125,10 +125,15 @@ def parse_pseudohaplotypes(tsv_file: str, contig_lengths: Dict[str, int]) -> Tup
             
             chain_key = (chromosome, chain_id)
             
-            if haplotype_id == '1':
-                chain_data[chain_key]['hap1_path'] = path
-            elif haplotype_id == '2':
-                chain_data[chain_key]['hap2_path'] = path
+            # hap2 may span multiple graph-connected sub-chains (one row each,
+            # distinguished by the subchain_id column); accumulate their paths
+            # so the chain length is not undercounted.
+            key = 'hap1_path' if haplotype_id == '1' else 'hap2_path' if haplotype_id == '2' else None
+            if key is not None:
+                if chain_data[chain_key][key]:
+                    chain_data[chain_key][key] += ',' + path
+                else:
+                    chain_data[chain_key][key] = path
         
         # Process each chain
         for (chromosome, chain_id), data in chain_data.items():

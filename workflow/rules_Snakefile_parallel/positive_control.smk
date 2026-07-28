@@ -13,7 +13,7 @@ rule prepare_positive_control:
         graph_gbz_hg2=config["graph_base_hg2"] + ".gbz",
         graph_hapl_hg2=config["graph_base_hg2"] + ".hapl",
         awk_script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/process_out.awk",
-        ont_r10_sequence="/private/groups/migalab/kkyriaki/experiments/data/GIAB_2025/HG002/{sample_id}/{sample_id}.fastq"
+        ont_r10_sequence=get_ont_r10_fastq
     params:
         k=config["HAPLOTYPE_SAMPLING"]["num_haps"],
         diploid_sampling="--diploid_sampling" if config["HAPLOTYPE_SAMPLING"]["diploid_sampling"] else ""
@@ -27,20 +27,20 @@ rule prepare_positive_control:
     shell:
         """
         echo "------Haplotype sampling of HG2 graph------"
-        vg haplotypes -v 2 -t {threads} --include-reference {params.diploid_sampling} --num-haplotypes {params.k} \
+        {VG_BIN} haplotypes -v 2 -t {threads} --include-reference {params.diploid_sampling} --num-haplotypes {params.k} \
             -i {input.graph_hapl_hg2} -k {input.kff} -g {output.sampled_hg2_gbz} {input.graph_gbz_hg2}
 
         echo "------Convert the sampled HG2 graph to a PGVG graph------"
-        vg convert -t {threads} {output.sampled_hg2_gbz} -p > {output.sampled_pg_vg_hg2}
+        {VG_BIN} convert -t {threads} {output.sampled_hg2_gbz} -p > {output.sampled_pg_vg_hg2}
 
         echo "------Compute snarls for the sampled HG2 graph------"
-        vg snarls -t {threads} -T {output.sampled_hg2_gbz} > {output.snarls_hg2}
+        {VG_BIN} snarls -t {threads} -T {output.sampled_hg2_gbz} > {output.snarls_hg2}
 
         echo "------Align reads to the sampled HG2 graph------"
-        vg giraffe -t {threads} -b r10 -f {input.ont_r10_sequence} -Z {output.sampled_hg2_gbz} --output-format gaf 2>> {log} | {input.awk_script} > {output.alignment_gaf}
+        {VG_BIN} giraffe -t {threads} -b r10 -f {input.ont_r10_sequence} -Z {output.sampled_hg2_gbz} --output-format gaf 2>> {log} | {input.awk_script} > {output.alignment_gaf}
 
         echo "------Sort and index the alignment file------"
-        vg gamsort -t {threads} -p -G {output.alignment_gaf} | bgzip -c > {output.alignment_gaf_sorted}
+        {VG_BIN} gamsort -t {threads} -p -G {output.alignment_gaf} | bgzip -c > {output.alignment_gaf_sorted}
         tabix -@ {threads} -p gaf {output.alignment_gaf_sorted}
         """
 
@@ -61,7 +61,7 @@ if config.get("RUN_GBZ_QUERY"):
             slurm_partition=choose_partition(3)
         shell:
             """
-            vg chains -p -o {output.chains} {input.gbz} {input.distance_index} > {log} 2>&1
+            {VG_BIN} chains -p -o {output.chains} {input.gbz} {input.distance_index} > {log} 2>&1
             """
     
     rule generate_gbz_db_for_positive_control:
@@ -99,7 +99,7 @@ if config.get("RUN_GBZ_QUERY"):
             """
             set -e -o pipefail
             echo "Sorting GAF and creating GBWT index..."
-            vg gamsort --progress --threads {threads} --gbwt-output {output.gbwt} --gaf-input {input.combined_gaf} | bgzip --threads 16 > {output.gaf}
+            {VG_BIN} gamsort --progress --threads {threads} --gbwt-output {output.gbwt} --gaf-input {input.combined_gaf} | bgzip --threads 16 > {output.gaf}
             
             echo "Creating GAF database..."
             gaf2db -o {output.gaf_db} -g {output.gbwt} --block-size 10 {output.gaf}
@@ -133,8 +133,8 @@ if config.get("RUN_GBZ_QUERY"):
                 f"--gaf-base {input.gaf_db} --gaf-output {output.subgraph_gaf} {input.gbz_db} > {output.subgraph_gfa} 2>> {log}"
             )
             subprocess.run(query_cmd, shell=True, check=True)
-            subprocess.run(f"vg convert -g {output.subgraph_gfa} -p > {output.subgraph_pg_vg}", shell=True, check=True)        
-            subprocess.run(f"vg index {output.subgraph_pg_vg} --threads {threads} --dist-name {output.subgraph_pg_dist}", shell=True, check=True)
+            subprocess.run(f"{VG_BIN} convert -g {output.subgraph_gfa} -p > {output.subgraph_pg_vg}", shell=True, check=True)        
+            subprocess.run(f"{VG_BIN} index {output.subgraph_pg_vg} --threads {threads} --dist-name {output.subgraph_pg_dist}", shell=True, check=True)
 
     
     if not config.get("USE_FULL_GRAPH"):
@@ -266,11 +266,11 @@ else:
             slurm_partition=choose_partition(100)
         shell:
             """
-            vg chunk -a {input.sorted_gaf_hg2} -F -g -x {input.sampled_gbz_hg2} -p {params.region} -S {input.snarls_hg2} --trace -t {threads} -b {params.prefix} > {output.subgraph_vg} 2> {log}
+            {VG_BIN} chunk -a {input.sorted_gaf_hg2} -F -g -x {input.sampled_gbz_hg2} -p {params.region} -S {input.snarls_hg2} --trace -t {threads} -b {params.prefix} > {output.subgraph_vg} 2> {log}
             mv {params.prefix}{params.region_underscore}.gaf {output.chunked_gaf_hg2}
-            vg convert -p {output.subgraph_vg} > {output.subgraph_pg_vg}
-            vg convert -f {output.subgraph_pg_vg} > {output.subgraph_pg_gfa}
-            vg index -t {threads} {output.subgraph_pg_vg} --dist-name {output.subgraph_pg_dist}
+            {VG_BIN} convert -p {output.subgraph_vg} > {output.subgraph_pg_vg}
+            {VG_BIN} convert -f {output.subgraph_pg_vg} > {output.subgraph_pg_gfa}
+            {VG_BIN} index -t {threads} {output.subgraph_pg_vg} --dist-name {output.subgraph_pg_dist}
             """
 
     rule annotate_gam_gaf_with_refpos_for_positive_control:
@@ -291,9 +291,9 @@ else:
         shell:
             """
             sort {input.chunked_gaf} | uniq > {output.chunked_gaf_uniq}
-            vg convert --gaf-to-gam {output.chunked_gaf_uniq} {input.sampled_gbz} > {output.chunked_gam}
-            vg annotate -x {input.sampled_gbz} -a {output.chunked_gam} -p -P -t {threads} > {output.annotated_gam}
-            vg view -a {output.annotated_gam} -j | python {input.script} --gaf {output.chunked_gaf_uniq} --output {output.annotated_gaf}
+            {VG_BIN} convert --gaf-to-gam {output.chunked_gaf_uniq} {input.sampled_gbz} > {output.chunked_gam}
+            {VG_BIN} annotate -x {input.sampled_gbz} -a {output.chunked_gam} -p -P -t {threads} > {output.annotated_gam}
+            {VG_BIN} view -a {output.annotated_gam} -j | python {input.script} --gaf {output.chunked_gaf_uniq} --output {output.annotated_gaf}
             """
 
     rule run_anchor_generatation_with_full_graph_and_vg_chunk_for_positive_control:

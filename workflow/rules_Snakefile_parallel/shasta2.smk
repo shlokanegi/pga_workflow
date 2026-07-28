@@ -3,10 +3,12 @@ if config.get("RUN_SHASTA2"):
         output: 
             assembly_fasta="results_hs/hs-{k}{ds}/{sample_id}/shasta2/ShastaRun_{shasta2_params}/Assembly.fasta"
         input:
-            shasta2=config["SHASTA2"]["bin"],
             shasta2_conf=config["SHASTA2"]["conf"],
-            sample_fasta="results/reads/{sample_id}.fasta"
+            sample_fasta="results/reads/{ }.fasta"
         params:
+            # Binary is in params (not input) so rebuilding shasta2 does
+            # NOT trigger reruns of previously-successful chunks.
+            shasta2=config["SHASTA2"]["bin"],
             shasta2_params=construct_shasta2_params_str_from_config()
         threads: 128
         resources:
@@ -27,7 +29,7 @@ if config.get("RUN_SHASTA2"):
                 rm -rf $assemblyDirectory
             fi
 
-            {input.shasta2} --input {input.sample_fasta} --config {input.shasta2_conf} --threads {threads} --output $assemblyDirectory
+            {params.shasta2} --input {input.sample_fasta} --config {input.shasta2_conf} --threads {threads} --output $assemblyDirectory
             """
 
     rule align_shasta2_denovo_assembly_to_reference:

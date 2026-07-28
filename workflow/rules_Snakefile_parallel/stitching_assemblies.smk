@@ -1,50 +1,52 @@
 # --------- PGA workflow with raw reads --------- #
 
-# At the top is pga.smk
+# Per-sample chunk metadata now lives in helpers.smk
+# (chunks_per_chromosome_for / chunk_pairs_per_chromosome_for / etc.).
+# These helpers are called from input/params functions which receive
+# `wildcards` and therefore can be resolved per-sample, lazily, after the
+# `run_chunk_point_finding` checkpoint has run for that sample.
+
+
 def get_chain_bounds_for_overlapping_region_between_adjacent_chunks(wildcards):
     """Get the chain bounds for the overlapping region between adjacent chunks."""
-    current_chromosome = wildcards.chromosome
     chunk_id = int(wildcards.chunk_id)
     next_chunk_id = int(wildcards.next_chunk_id)
-    
-    end_node_of_chunk = chunk_df.loc[chunk_id, 'end_node']
-    orient=chunk_df.loc[chunk_id, 'start_orientation']
-    start_node_of_next_chunk = chunk_df.loc[next_chunk_id, 'start_node']
+    df = get_chunk_df_for_sample(wildcards.sample_id, wildcards.k, wildcards.ds)
+
+    end_node_of_chunk = df.loc[chunk_id, "end_node"]
+    orient = df.loc[chunk_id, "start_orientation"]
+    start_node_of_next_chunk = df.loc[next_chunk_id, "start_node"]
 
     return f"{start_node_of_next_chunk}:0:{orient}-{end_node_of_chunk}:0:{orient}"
 
 
-# Create a dictionary of chunks per chromosome {chromosome: [chunk1, chunk2, ...]}
-chunks_per_chromosome = {}
-for index, row in chunk_df.iterrows():
-    # row number is the chunk id
-    chunk_id = index
-    # get the chromosome from path_name
-    chromosome = row['path_name'].split("#")[2]
-    if chromosome not in chunks_per_chromosome:
-        chunks_per_chromosome[chromosome] = []
-    chunks_per_chromosome[chromosome].append(chunk_id)
-
-# Create chromosome-wise "chunk pairs" to stitch {chromosome: [(chunk1, chunk2), (chunk2, chunk3), ...]}
-chunk_pairs_per_chromosome = {}
-for chromosome in CHROMOSOMES_TO_STITCH:    # Skip chromosomes for stitching. Will generate a chromosome-scale assembly once after merging all 
-    for chunk_id in chunks_per_chromosome[chromosome]:
-        if chunk_id + 1 in chunks_per_chromosome[chromosome]:
-            if chromosome not in chunk_pairs_per_chromosome:
-                chunk_pairs_per_chromosome[chromosome] = []
-            chunk_pairs_per_chromosome[chromosome].append((chunk_id, chunk_id + 1))
+def _chunk_pairs_for_chromosome(wildcards):
+    """Return the list of (chunk_id, next_chunk_id) pairs for this sample on
+    the wildcard's chromosome (skip-chr filtered)."""
+    # Force the chunking checkpoint to run for this sample first.
+    checkpoints.run_chunk_point_finding.get(
+        sample_id=wildcards.sample_id, k=wildcards.k, ds=wildcards.ds
+    )
+    pairs = chunk_pairs_per_chromosome_for(
+        wildcards.sample_id, wildcards.k, wildcards.ds
+    )
+    return pairs.get(wildcards.chromosome, [])
 
 
 def get_chunk_pair_stitched_gfas(wildcards):
     """Get the stitched GFA files for all chunk pairs in the current chromosome."""
     current_chromosome = wildcards.chromosome
-    chunk_pairs_in_current_chromosome = chunk_pairs_per_chromosome[current_chromosome]
+    chunk_pairs_in_current_chromosome = _chunk_pairs_for_chromosome(wildcards)
     stitched_gfas_in_current_chromosome = []
 
     for chunk_id, next_chunk_id in chunk_pairs_in_current_chromosome:
-        stitched_gfa = f"results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/combined/{current_chromosome}/stitched/{wildcards.p_k_c}/{chunk_id}_{next_chunk_id}_stitched_assembly.gfa"
+        stitched_gfa = (
+            f"results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/"
+            f"{wildcards.region_id}/combined/{current_chromosome}/stitched/"
+            f"{wildcards.p_k_c}/{chunk_id}_{next_chunk_id}_stitched_assembly.gfa"
+        )
         stitched_gfas_in_current_chromosome.append(stitched_gfa)
-    
+
     return stitched_gfas_in_current_chromosome
 
 ### RULES ###
@@ -77,220 +79,45 @@ if config.get("ASSEMBLE_CHUNKS") and config.get("STITCH_CHUNKS_PER_CHROMOSOME"):
             fi
             """
 
-    rule extract_graph_unique_minimizers_for_ovlp_region:
+    # NEW anchor-based stitching: replaces extract_graph_unique_minimizers_for_ovlp_region,
+    # find_assembly_contigs_with_ovlp_minimizers, find_candidate_paths_for_stitching,
+    # align_next_chunk_to_current_chunk, and generate_stitched_gfa (all commented out above).
+    rule anchor_stitch_chunk_pair:
         output:
-            graph_minimizers="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{chunk_id}_{next_chunk_id}_graph_unique_minimizers_for_ovlp_region.tsv"
-        input:
-            minimizer_finding_bin="/private/groups/migalab/shnegi/vg_anchors_project/gbwtgraph/bin/minimizer_inspector",
-            staging_flag="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/done-staging-min-gbz.txt"
-        params:
-            sampled_gbz=lambda wildcards: config['TMPDIR'] + f"/{wildcards.sample_id}-{wildcards.k}{wildcards.ds}-sampled.gbz",
-            sampled_min=lambda wildcards: config['TMPDIR'] + f"/{wildcards.sample_id}-{wildcards.k}{wildcards.ds}-sampled.longread.withzip.min",
-            next_chunk_id=lambda wildcards: int(wildcards.chunk_id) + 1,
-            ovlp_region_bounds=lambda wildcards: get_chain_bounds_for_overlapping_region_between_adjacent_chunks(wildcards)
-        log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/stitched/{chunk_id}_{next_chunk_id}_graph_unique_minimizers_for_ovlp_region.log"
-        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/stitched/{chunk_id}_{next_chunk_id}_graph_unique_minimizers_for_ovlp_region.benchmark.txt"
-        resources:
-            mem_mb=30000,
-            disk_mb=30000,
-            cores=2,
-            slurm_partition="short"
-        shell:
-            """
-            # Use the same libhandlegraph.so that vg-anchors uses (has all required symbols)
-            export LD_LIBRARY_PATH=/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/libbdsg/build/lib.linux-x86_64-cpython-310:$LD_LIBRARY_PATH
-            {input.minimizer_finding_bin} --min {params.sampled_min} --gbz {params.sampled_gbz} --node-walk {params.ovlp_region_bounds} --output {config[TMPDIR]}/{wildcards.sample_id}-{wildcards.k}{wildcards.ds}-{wildcards.region_id}-{wildcards.chunk_id}_{wildcards.next_chunk_id}_graph_unique_minimizers_for_ovlp_region.tsv > {log} 2>&1
-
-            rsync -av {config[TMPDIR]}/{wildcards.sample_id}-{wildcards.k}{wildcards.ds}-{wildcards.region_id}-{wildcards.chunk_id}_{wildcards.next_chunk_id}_graph_unique_minimizers_for_ovlp_region.tsv {output.graph_minimizers}
-            """
-
-    # rule extract_graph_unique_minimizers_for_ovlp_region:
-    #     output:
-    #         graph_minimizers="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{chunk_id}_{next_chunk_id}_graph_unique_minimizers_for_ovlp_region.tsv"
-    #     input:
-    #         minimizer_finding_bin="/private/groups/migalab/shnegi/vg_anchors_project/gbwtgraph/bin/minimizer_inspector",
-    #         sampled_gbz = "results_hs/graph/{sample_id}/{sample_id}-{k}{ds}-sampled.gbz"
-    #     params:
-    #         next_chunk_id = lambda wildcards: int(wildcards.chunk_id) + 1,
-    #         sampled_min = lambda wildcards, input: input.sampled_gbz.replace(".gbz", ".longread.withzip.min"),
-    #         ovlp_region_bounds = lambda wildcards: get_chain_bounds_for_overlapping_region_between_adjacent_chunks(wildcards)
-    #     log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/stitched/{chunk_id}_{next_chunk_id}_graph_unique_minimizers_for_ovlp_region.log"
-    #     benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/stitched/{chunk_id}_{next_chunk_id}_graph_unique_minimizers_for_ovlp_region.benchmark.txt"
-    #     resources:
-    #         mem_mb=30000,
-    #         cores=1,
-    #         slurm_partition="short"
-    #     shell:
-    #         """
-    #         # Use the same libhandlegraph.so that vg-anchors uses (has all required symbols)
-    #         export LD_LIBRARY_PATH=/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/libbdsg/build/lib.linux-x86_64-cpython-310:$LD_LIBRARY_PATH
-    #         {input.minimizer_finding_bin} --min {params.sampled_min} --gbz {input.sampled_gbz} --node-walk {params.ovlp_region_bounds} --output {output.graph_minimizers} > {log} 2>&1
-    #         """
-
-    rule find_assembly_contigs_with_ovlp_minimizers:
-        output:
-            assembly_contigs_minimizers="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_contigs_minimizers_{chunk_id}.tsv",
-            assembly_contigs_minimizers_next="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_contigs_minimizers_{next_chunk_id}.tsv"
-        input:
-            script="/private/groups/migalab/shnegi/vg_anchors_project/gbwtgraph/scripts/minimizer_contig_mapper.py",
-            graph_minimizers="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{chunk_id}_{next_chunk_id}_graph_unique_minimizers_for_ovlp_region.tsv",
-            current_chunk_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/ShastaRun_{p_k_c}/Assembly.fasta",
-            next_chunk_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{next_chunk_id}/shasta/ShastaRun_{p_k_c}/Assembly.fasta"
-        params:
-            next_chunk_id = lambda w: int(w.chunk_id) + 1,
-            current_gfa = lambda wildcards, input: input.current_chunk_assembly.replace(".fasta", ".gfa"),
-            next_gfa = lambda wildcards, input: input.next_chunk_assembly.replace(".fasta", ".gfa"),
-        log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_find_assembly_contigs_with_ovlp_minimizers.log"
-        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_find_assembly_contigs_with_ovlp_minimizers.benchmark.txt"
-        resources:
-            mem_mb=100,
-            cores=1,
-            slurm_partition="short"
-        shell:
-            """
-            ## First chunk
-            python {input.script} \
-                --walk-tsv {input.graph_minimizers} \
-                --gfa {params.current_gfa} \
-                --output {output.assembly_contigs_minimizers} > {log} 2>&1
-            
-            ## Next chunk
-            python {input.script} \
-                --walk-tsv {input.graph_minimizers} \
-                --gfa {params.next_gfa} \
-                --output {output.assembly_contigs_minimizers_next} >> {log} 2>&1
-            """
-
-
-    # rule find_candidate_paths_for_stitching:
-    #     output:
-    #         current_chunk_candidate_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_candidate_paths_{chunk_id}.fasta",
-    #         next_chunk_candidate_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_candidate_paths_{next_chunk_id}.fasta",
-    #         current_chunk_meta_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_candidate_paths_{chunk_id}.meta.tsv",
-    #         next_chunk_meta_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_candidate_paths_{next_chunk_id}.meta.tsv",
-    #         current_chunk_stats_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_candidate_paths_{chunk_id}.stats.tsv",
-    #         next_chunk_stats_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_candidate_paths_{next_chunk_id}.stats.tsv",
-    #     input:
-    #         script_bin="/private/groups/migalab/shnegi/vg_anchors_project/gbwtgraph/scripts/contig_filter_extract",
-    #         # script_R="/private/groups/migalab/shnegi/vg_anchors_project/gbwtgraph/scripts/visualise_hits_dist.R",
-    #         assembly_contigs_minimizers="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_contigs_minimizers_{chunk_id}.tsv",
-    #         assembly_contigs_minimizers_next="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_contigs_minimizers_{next_chunk_id}.tsv",
-    #         current_chunk_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/ShastaRun_{p_k_c}/Assembly.fasta",
-    #         next_chunk_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{next_chunk_id}/shasta/ShastaRun_{p_k_c}/Assembly.fasta"
-    #     params:
-    #         next_chunk_id = lambda w: int(w.chunk_id) + 1,
-    #         current_gfa = lambda wildcards, input: input.current_chunk_assembly.replace(".fasta", ".gfa"),
-    #         next_gfa = lambda wildcards, input: input.next_chunk_assembly.replace(".fasta", ".gfa"),
-    #     log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_find_candidate_paths_for_stitching.log"
-    #     benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_find_candidate_paths_for_stitching.benchmark.txt"
-    #     resources:
-    #         mem_mb=10,
-    #         cores=1,
-    #         slurm_partition="short"
-    #     shell:
-    #         """
-    #         ## First chunk
-    #         echo "Running first chunk: {wildcards.chunk_id}"
-    #         {input.script_bin} --chunk-id {wildcards.chunk_id} --contig-tsv {input.assembly_contigs_minimizers} --gfa {params.current_gfa} \
-    #             --fasta-output {output.current_chunk_candidate_fasta} --metadata-output {output.current_chunk_meta_tsv} \
-    #             --percentile 0 --keep-full-threshold 0 --contig-type target --stats-output {output.current_chunk_stats_tsv} > {log} 2>&1
-            
-    #         echo ""
-    #         echo "================================================"
-    #         echo ""
-
-    #         ## Next chunk
-    #         echo "Running next chunk: {wildcards.next_chunk_id}"
-    #         {input.script_bin} --chunk-id {wildcards.next_chunk_id} --contig-tsv {input.assembly_contigs_minimizers_next} --gfa {params.next_gfa} \
-    #             --fasta-output {output.next_chunk_candidate_fasta} --metadata-output {output.next_chunk_meta_tsv} \
-    #             --percentile 0 --keep-full-threshold 0 --contig-type query --stats-output {output.next_chunk_stats_tsv} >> {log} 2>&1
-            
-    #         """
-
-    rule find_candidate_paths_for_stitching:
-        output:
-            current_chunk_candidate_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_candidate_paths.seqs_{chunk_id}.fasta",
-            next_chunk_candidate_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_candidate_paths.seqs_{next_chunk_id}.fasta",
-            current_chunk_candidate_contigs_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_candidate_paths.candidate_contigs_{chunk_id}.tsv",
-            next_chunk_candidate_contigs_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_candidate_paths.candidate_contigs_{next_chunk_id}.tsv"
-        input:
-            script_bin="/private/groups/migalab/shnegi/vg_anchors_project/gbwtgraph/scripts/contig_filter_extract",
-            # script_R="/private/groups/migalab/shnegi/vg_anchors_project/gbwtgraph/scripts/visualise_hits_dist.R",
-            assembly_contigs_minimizers="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_contigs_minimizers_{chunk_id}.tsv",
-            assembly_contigs_minimizers_next="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_contigs_minimizers_{next_chunk_id}.tsv",
-            current_chunk_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/ShastaRun_{p_k_c}/Assembly.fasta",
-            next_chunk_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{next_chunk_id}/shasta/ShastaRun_{p_k_c}/Assembly.fasta"
-        params:
-            next_chunk_id = lambda w: int(w.chunk_id) + 1,
-            current_gfa = lambda wildcards, input: input.current_chunk_assembly.replace(".fasta", ".gfa"),
-            next_gfa = lambda wildcards, input: input.next_chunk_assembly.replace(".fasta", ".gfa"),
-            prefix="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_candidate_paths"
-        log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_find_candidate_paths_for_stitching.log"
-        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_find_candidate_paths_for_stitching.benchmark.txt"
-        resources:
-            mem_mb=10,
-            cores=1,
-            slurm_partition="short"
-        shell:
-            """
-            {input.script_bin} --chunk-ids {wildcards.chunk_id}_{wildcards.next_chunk_id} --target-tsv {input.assembly_contigs_minimizers} --query-tsv {input.assembly_contigs_minimizers_next} \
-                --target-gfa {params.current_gfa} --query-gfa {params.next_gfa} --max-target-path-length 50000 --output-prefix {params.prefix}  > {log} 2>&1            
-            """
-
-
-    rule align_next_chunk_to_current_chunk:
-        output:
-            paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_chunk_overlaps.paf"
-        input:
-            current_chunk_candidate_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_candidate_paths.seqs_{chunk_id}.fasta",
-            next_chunk_candidate_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_candidate_paths.seqs_{next_chunk_id}.fasta",
-        params:
-            next_chunk_id = lambda w: int(w.chunk_id) + 1,
-            prefix="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_candidate_paths"
-        log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_align_next_chunk_to_current_chunk.log"
-        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_align_next_chunk_to_current_chunk.benchmark.txt"
-        threads: 2  # Use single thread for deterministic output
-        resources:
-            mem_mb=1000,
-            cores=2,
-            slurm_partition="short"
-        shell:
-            """
-            # Using -t 1 ensures deterministic alignment output
-            minimap2 -t {threads} -x asm5 -c {input.current_chunk_candidate_fasta} {input.next_chunk_candidate_fasta} > {output.paf}
-            """
-
-    rule generate_stitched_gfa:
-        output:
-            filtered_paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_chunk_overlaps.filtered.paf",
             stitched_gfa="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_stitched_assembly.gfa",
-            stats_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_stitched_assembly.stats.tsv",
-            report="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_stitched_assembly.report.txt"
+            stitch_stats="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_stitched_assembly.anchor_stats.tsv"
         input:
-            script="/private/groups/migalab/shnegi/vg_anchors_project/gbwtgraph/scripts/find_paths_in_overlap.py",
-            # plotting_script="/private/groups/migalab/shnegi/vg_anchors_project/gbwtgraph/scripts/plot_overlap_igv_style.py",
-            overlap_paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_chunk_overlaps.paf",
+            script="/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/tailor/scripts/anchor_stitch.py",
             current_chunk_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/ShastaRun_{p_k_c}/Assembly.fasta",
-            next_chunk_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{next_chunk_id}/shasta/ShastaRun_{p_k_c}/Assembly.fasta",
-            current_chunk_candidate_contigs_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_candidate_paths.candidate_contigs_{chunk_id}.tsv",
-            next_chunk_candidate_contigs_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_candidate_paths.candidate_contigs_{next_chunk_id}.tsv"
+            next_chunk_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{next_chunk_id}/shasta/ShastaRun_{p_k_c}/Assembly.fasta"
         params:
-            next_chunk_id = lambda w: int(w.chunk_id) + 1,
-            current_gfa = lambda wildcards, input: input.current_chunk_assembly.replace(".fasta", ".gfa"),
-            next_gfa = lambda wildcards, input: input.next_chunk_assembly.replace(".fasta", ".gfa"),
-            prefix="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_candidate_paths"
-        log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_generate_stitched_gfa.log"
-        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_generate_stitched_gfa.benchmark.txt"
+            next_chunk_id=lambda w: int(w.chunk_id) + 1,
+            current_shasta_dir=lambda w: f"results_hs/hs-{w.k}{w.ds}/{w.sample_id}/{w.region_id}/{w.chunk_id}/shasta/ShastaRun_{w.p_k_c}",
+            next_shasta_dir=lambda w: f"results_hs/hs-{w.k}{w.ds}/{w.sample_id}/{w.region_id}/{w.next_chunk_id}/shasta/ShastaRun_{w.p_k_c}",
+            # Drop candidate contig pairs sharing fewer walks than this (filters incidental
+            # single-anchor bubble-entry pairs that produce spurious stitched contigs).
+            min_pair_shared=config.get("ANCHOR_STITCH", {}).get("min_pair_shared", 3),
+            # Drop non-stitched contigs whose fraction of shared-walk anchors >= this.
+            # These sit almost entirely in the overlap region and would otherwise be
+            # passed through as redundant copies of the stitched contigs.
+            min_lonely_shared_frac=config.get("ANCHOR_STITCH", {}).get("min_lonely_shared_frac", 0.5)
+        log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_anchor_stitch.log"
+        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_anchor_stitch.benchmark.txt"
         resources:
-            mem_mb=10,
+            mem_mb=4000,
             cores=1,
             slurm_partition="short"
         shell:
             """
-            python {input.script} --paf {input.overlap_paf} -g0 {params.current_gfa} -g1 {params.next_gfa} -c {wildcards.chunk_id}_{params.next_chunk_id} \
-                -o {output.filtered_paf} -s {output.stitched_gfa} -t {output.stats_tsv} -c0 {input.current_chunk_candidate_contigs_tsv} -c1 {input.next_chunk_candidate_contigs_tsv} \
-                --report {output.report} > {log} 2>&1
+            python {input.script} \
+                --chunk {wildcards.chunk_id}={params.current_shasta_dir} \
+                --chunk {wildcards.next_chunk_id}={params.next_shasta_dir} \
+                --min-pair-shared {params.min_pair_shared} \
+                --min-lonely-shared-frac {params.min_lonely_shared_frac} \
+                --stitch-gfa {output.stitched_gfa} \
+                --stitch-stats {output.stitch_stats} > {log} 2>&1
             """
+
 
     rule postprocess_stitched_assembly:
         output:
@@ -305,7 +132,7 @@ if config.get("ASSEMBLE_CHUNKS") and config.get("STITCH_CHUNKS_PER_CHROMOSOME"):
         benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/combined/{chromosome}/stitched/{p_k_c}/{chunk_id}_{next_chunk_id}_postprocess_stitched_assembly.benchmark.txt"
         threads: 1
         resources:
-            mem_mb=20000,
+            mem_mb=100000,
             cores=1,
             slurm_partition="short"
         shell:
@@ -638,6 +465,91 @@ if config.get("ASSEMBLE_CHUNKS") and config.get("STITCH_CHUNKS_PER_CHROMOSOME"):
                 --pixelsPerMb 10 --minAlignmentQuality 1 --minAlignmentLength 0
             """
 
+    ################################################################################
+    # Clip censats from PGA assembly PAF
+    ################################################################################
+    rule clip_censats_from_pga_assembly_paf:
+        output:
+            censat_clipped_paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.fasta.paf_censat_clipped.paf"
+        input:
+            script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/clip_censats_from_paf.py",
+            pga_assembly_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.fasta",
+            censat_bed=config["HG002v1_1_censat_bed"]
+        params:
+            skip_chroms=f"--skip-chrs {','.join(SKIP_CHROMOSOMES)}" if SKIP_CHROMOSOMES else ""
+        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/combined/clip_censats_from_pga_assembly_paf_{p_k_c}.benchmark.txt"
+        log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/combined/clip_censats_from_pga_assembly_paf_{p_k_c}.log"
+        resources:
+            mem_mb=1000,
+            cores=1,
+            slurm_partition="short"
+        shell:
+            """
+            python {input.script} {input.pga_assembly_fasta}.paf {input.censat_bed} -o {output.censat_clipped_paf} {params.skip_chroms} > {log} 2>&1
+            """
+        
+    if config.get("RUN_SV_DEBUGGING"):
+        rule get_svs_from_pga_assembly_paf_against_hg002:
+            output:
+                svs_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.fasta.paf_censat_clipped.svs.all.tsv"
+            input:
+                script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/call_svs_from_paf.py",
+                censat_clipped_paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.fasta.paf_censat_clipped.paf"
+            resources:
+                mem_mb=1000,
+                cores=1,
+                slurm_partition="short"
+            shell:
+                """
+                outdir=$(dirname {output.svs_tsv})
+                prefix="$outdir/$(basename {input.censat_clipped_paf} .paf)"
+
+                python {input.script} {input.censat_clipped_paf} -o "$prefix" --min-size 1 --ref-name hg002v1.1
+                """
+
+        rule get_svs_from_pga_assembly_paf_against_hg002_unfiltered:
+            output:
+                svs_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.svs.all.tsv"
+            input:
+                script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/call_svs_from_paf_w_censat_removal.py",
+                whole_genome_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.fasta"
+            resources:
+                mem_mb=1000,
+                cores=1,
+                slurm_partition="short"
+            shell:
+                """
+                outdir=$(dirname {output.svs_tsv})
+                prefix="$outdir/$(basename {input.whole_genome_assembly} .fasta)"
+
+                python {input.script} {input.whole_genome_assembly}.paf -o "$prefix" --min-size 1 --ref-name hg002v1.1 \
+                    --chunks-tsv /private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/snarl_tree_builder_cpp/chunk_points_t80k_m35k_d50_D75_noCENT5000kb_v1000_test_skip10.tsv \
+                    --censat-bed /private/groups/migalab/shnegi/vg_anchors_project/references/hg002v1.1.cenSatv2.0.bed --censat-flank 0
+                """
+
+    rule get_censat_clipped_pga_assembly_analysepaf_stats:
+        output:
+            censat_clipped_pga_assembly_paf_analysepaf_stats="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.fasta.paf_censat_clipped.paf_analysepaf_stats.tsv"
+        input:
+            censat_clipped_pga_assembly_paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.fasta.paf_censat_clipped.paf"
+        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/combined/get_censat_clipped_pga_assembly_analysepaf_stats_{p_k_c}.benchmark.txt"
+        log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/combined/get_censat_clipped_pga_assembly_analysepaf_stats_{p_k_c}.log"
+        resources:
+            mem_mb=1000,
+            cores=1,
+            slurm_partition="short"
+        shell:
+            """
+            # analysePaf
+            /private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/analysePaf/build/analyzePaf \
+                --input {input.censat_clipped_pga_assembly_paf} \
+                --output {input.censat_clipped_pga_assembly_paf}_analysepaf \
+                --pixelsPerMb 10 --minAlignmentQuality 1 --minAlignmentLength 0
+            """
+
+    ################################################################################
+    # Get coverage stats for PGA assembly
+    ################################################################################
     rule get_whole_genome_assembly_coverage_stats:
         output:
             assembly_stats="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}_assembly_stats.tsv",
@@ -795,96 +707,86 @@ if config.get("ASSEMBLE_CHUNKS") and config.get("STITCH_CHUNKS_PER_CHROMOSOME"):
                     --pixelsPerMb 10 --minAlignmentQuality 1 --minAlignmentLength 0
                 """
 
-        rule get_whole_genome_assembly_pafAnalyzer_stats_noCensatContigs:
-            output:
-                combined_merged_assembly_noCensatContigs_paf_pafAnalyzer_csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_noCensatContigs_{p_k_c}.fasta_pafAnalyzer.csv",
-                combined_merged_assembly_noCensatContigs_paf_pafAnalyzer_html="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_noCensatContigs_{p_k_c}.fasta_pafAnalyzer.html",
-                combined_merged_assembly_noCensatContigs_paf_pafAnalyzer_rejected="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_noCensatContigs_{p_k_c}.fasta_pafAnalyzer_rejected.csv"
-            input:
-                pafAnalyzer_bin="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/pafAnalyzer/build/pafAnalyzer",
-                combined_merged_assembly_noCensatContigs_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_noCensatContigs_{p_k_c}.fasta"
-            benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/combined/get_whole_genome_assembly_pafAnalyzer_stats_noCensatContigs_{p_k_c}.benchmark.txt"
-            log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/combined/get_whole_genome_assembly_pafAnalyzer_stats_noCensatContigs_{p_k_c}.log"
-            resources:
-                mem_mb=100,
-                cores=1,
-                slurm_partition="medium"
-            shell:
-                """
-                {input.pafAnalyzer_bin} \
-                    -i {input.combined_merged_assembly_noCensatContigs_fasta}.paf \
-                    -o {input.combined_merged_assembly_noCensatContigs_fasta}_pafAnalyzer \
-                    --pixelsPerMb 10
-                """
-        
-        rule plot_whole_genome_assembly_pafAnalyzer_plots_noCensatContigs:
-            output:
-                combined_merged_assembly_noCensatContigs_paf_pafAnalyzer_qplots="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_noCensatContigs_{p_k_c}.fasta_pafAnalyzer_qplots.pdf"
-            input:
-                script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/assemblyQ_plots.R",
-                combined_merged_assembly_noCensatContigs_paf_pafAnalyzer_csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_noCensatContigs_{p_k_c}.fasta_pafAnalyzer.csv"
-            resources:
-                mem_mb=10,
-                cores=1,
-                slurm_partition="short"
-            shell:
-                """
-                Rscript {input.script} -i {input.combined_merged_assembly_noCensatContigs_paf_pafAnalyzer_csv} -o {output.combined_merged_assembly_noCensatContigs_paf_pafAnalyzer_qplots}
-                """
-
-    ## WITHOUT REMOVING CENSAT ALIGNED CONTIGS ###
-    else:
-
-        rule get_whole_genome_assembly_pafAnalyzer_stats:
-            output:
-                combined_merged_assembly_paf_pafAnalyzer_csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.fasta_pafAnalyzer.csv",
-                combined_merged_assembly_paf_pafAnalyzer_html="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.fasta_pafAnalyzer.html",
-                combined_merged_assembly_paf_pafAnalyzer_rejected="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.fasta_pafAnalyzer_rejected.csv"
-            input:
-                pafAnalyzer_bin="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/pafAnalyzer/build/pafAnalyzer",
-                combined_merged_assembly_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.fasta"
-            benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/combined/get_whole_genome_assembly_pafAnalyzer_stats_{p_k_c}.benchmark.txt"
-            log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/combined/get_whole_genome_assembly_pafAnalyzer_stats_{p_k_c}.log"
-            resources:
-                mem_mb=100,
-                cores=1,
-                slurm_partition="medium"
-            shell:
-                """
-                {input.pafAnalyzer_bin} \
-                    -i {input.combined_merged_assembly_fasta}.paf \
-                    -o {input.combined_merged_assembly_fasta}_pafAnalyzer \
-                    --pixelsPerMb 10
-                """
-        
-        rule plot_whole_genome_assembly_pafAnalyzer_plots:
-            output:
-                combined_merged_assembly_paf_pafAnalyzer_qplots="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.fasta_pafAnalyzer_qplots.pdf"
-            input:
-                script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/assemblyQ_plots.R",
-                combined_merged_assembly_paf_pafAnalyzer_csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.fasta_pafAnalyzer.csv"
-            resources:
-                mem_mb=10,
-                cores=1,
-                slurm_partition="short"
-            shell:
-                """
-                Rscript {input.script} -i {input.combined_merged_assembly_paf_pafAnalyzer_csv} -o {output.combined_merged_assembly_paf_pafAnalyzer_qplots}
-                """
-
 if GENERATE_PSEUDOHAPLOTYPES:
+    # rule generate_pseudohaplotypes:
+    #     output:
+    #         pseudo_hap1_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.pseudo_hap1.fasta",
+    #         pseudo_hap2_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.pseudo_hap2.fasta",
+    #         pseudo_pseudohaplotypes_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.pseudo_pseudohaplotypes.tsv",
+    #         pseudo_ploidy_assignments_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.pseudo_ploidy_assignments.tsv"
+    #     input:
+    #         combined_merged_assembly_gfa="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.gfa"
+    #     params:
+    #         script="/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/assembler/pseudohaps_updated.py",
+    #         output_prefix="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.pseudo",
+    #         chunk_points_tsv=lambda wc: get_output_file_name_for_chunking_tsv().format(
+    #             sample_id=wc.sample_id, k=wc.k, ds=wc.ds
+    #         )
+    #     log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/combined/generate_pseudohaplotypes_{p_k_c}.log"
+    #     benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/combined/generate_pseudohaplotypes_{p_k_c}.benchmark.txt"
+    #     resources:
+    #         mem_mb=10000,
+    #         cores=1,
+    #         slurm_partition="short"
+    #     shell:
+    #         """
+    #         python {params.script} {input.combined_merged_assembly_gfa} -c {params.chunk_points_tsv} -o {params.output_prefix} > {log} 2>&1
+    #         """
+
+    # Step 1: compute anchor/snarl sibling relationships (the expensive half;
+    # loads Shasta anchor data per chunk). Produces the sibling TSV consumed by
+    # the build step below.
+    rule generate_pseudohaplotype_siblings:
+        output:
+            pseudo_sibling_contigs_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.pseudo_sibling_contigs.tsv"
+        input:
+            script="/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/assembler/pseudohaps_siblings.py",
+            combined_merged_assembly_gfa="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.gfa"
+        params:
+            output_prefix="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.pseudo",
+            chunk_points_tsv=lambda wc: get_output_file_name_for_chunking_tsv().format(
+                sample_id=wc.sample_id, k=wc.k, ds=wc.ds
+            ),
+            pipeline_config="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/config_ontR10_60x.yaml",
+        log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/combined/generate_pseudohaplotype_siblings_{p_k_c}.log"
+        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/combined/generate_pseudohaplotype_siblings_{p_k_c}.benchmark.txt"
+        resources:
+            mem_mb=10000,
+            cores=1,
+            slurm_partition="short"
+        shell:
+            """
+            python {input.script} {input.combined_merged_assembly_gfa} \
+                -c {params.chunk_points_tsv} \
+                -o {params.output_prefix} \
+                --config {params.pipeline_config} \
+                > {log} 2>&1
+            """
+
+    # Step 2: build hap1/hap2 from the GFA + precomputed sibling TSV. Does not
+    # touch the Shasta anchor data, so it is cheap to re-run on its own.
     rule generate_pseudohaplotypes:
         output:
             pseudo_hap1_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.pseudo_hap1.fasta",
             pseudo_hap2_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.pseudo_hap2.fasta",
             pseudo_pseudohaplotypes_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.pseudo_pseudohaplotypes.tsv",
-            pseudo_ploidy_assignments_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.pseudo_ploidy_assignments.tsv"
+            pseudo_ploidy_assignments_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.pseudo_ploidy_assignments.tsv",
+            pseudo_hap1_contigs_bandage_csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.pseudo_hap1_contigs.bandage.csv",
+            pseudo_hap2_contigs_bandage_csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.pseudo_hap2_contigs.bandage.csv",
+            pseudo_alt_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.pseudo_alt.fasta",
+            pseudo_alt_contigs_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.pseudo_alt_contigs.tsv"
         input:
-            combined_merged_assembly_gfa="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.gfa"
+            script="/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/assembler/pseudohaps_build.py",
+            combined_merged_assembly_gfa="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.gfa",
+            pseudo_sibling_contigs_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.pseudo_sibling_contigs.tsv"
         params:
-            script="/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/assembler/pseudohaps.py",
             output_prefix="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.pseudo",
-            chunk_points_tsv=config['CHUNK_POINT_FINDING']['tsv']
+            chunk_points_tsv=lambda wc: get_output_file_name_for_chunking_tsv().format(
+                sample_id=wc.sample_id, k=wc.k, ds=wc.ds
+            ),
+            pipeline_config="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/config_ontR10_60x.yaml",
+            alt_flank_bp=config.get("PSEUDOHAP", {}).get("alt_flank_bp", 50),
+            alt_min_len=config.get("PSEUDOHAP", {}).get("alt_min_len", 0),
         log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/combined/generate_pseudohaplotypes_{p_k_c}.log"
         benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/combined/generate_pseudohaplotypes_{p_k_c}.benchmark.txt"
         resources:
@@ -893,5 +795,12 @@ if GENERATE_PSEUDOHAPLOTYPES:
             slurm_partition="short"
         shell:
             """
-            python {params.script} {input.combined_merged_assembly_gfa} -c {params.chunk_points_tsv} -o {params.output_prefix} > {log} 2>&1
+            python {input.script} {input.combined_merged_assembly_gfa} \
+                -c {params.chunk_points_tsv} \
+                -o {params.output_prefix} \
+                -s {input.pseudo_sibling_contigs_tsv} \
+                --config {params.pipeline_config} \
+                --alt-flank-bp {params.alt_flank_bp} \
+                --alt-min-len {params.alt_min_len} \
+                > {log} 2>&1
             """

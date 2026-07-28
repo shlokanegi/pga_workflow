@@ -20,8 +20,16 @@ def print_only_primary_alignments(file):
     star_lines = tag_lines = no_tag_lines = tag_lines_selected = no_tag_lines_selected = tot_lines = 0
     with open_gaf(file) as f:
         for line in f:
+            # Skip SAM-style header lines (e.g. "@HD\tVN:Z:1.0") that newer vg giraffe
+            # (vg 1.74+) emits at the top of the GAF; the old vg did not. Without this the
+            # 2-field header line makes sp_line[4] raise IndexError and the whole parse dies,
+            # yielding an empty processed.gaf.
+            if line.startswith("@"):
+                continue
             tot_lines += 1
             sp_line = line.strip().split('\t')
+            if len(sp_line) < 12:            # not a complete GAF alignment record; skip defensively
+                continue
             if sp_line[4] == '*':
                 star_lines += 1
                 continue

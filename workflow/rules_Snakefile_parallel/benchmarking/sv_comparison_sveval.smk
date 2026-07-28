@@ -17,7 +17,7 @@ if config.get("RUN_SVEVAL"):
             filtered_hapdiff_sv_hifiasm_hic="results_hs/hs-{k}{ds}/{sample_id}/hifiasm_HiC_SVs/hapdiff_{reference}/hapdiff_hifiasm_hic_PASS.vcf"
         params:
             reference=get_reference_name(),
-            truth_set_name=get_truth_set_name(variant_class="sv"),
+            truth_set_name=get_truth_set_label(variant_class="sv"),
             include_truth_bed=lambda wc: (f"--region {get_truth_set_bed(reference=get_reference_name(), variant_class='sv')}" if get_truth_set_bed(reference=get_reference_name(), variant_class='sv') else ""),
             simprep=config[get_reference_name()]['SIMPREP_BED'],
             eval_method=lambda wc: (f"geno" if config["SVEVAL"]["eval"] == "geno" else "call")
@@ -81,7 +81,7 @@ if config.get("RUN_SVEVAL"):
             filtered_hapdiff_sv_pga="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/structural_variants/hapdiff_{reference}/{p_k_c}/hapdiff_PGA_PASS.vcf"
         params:
             reference=get_reference_name(),
-            truth_set_name=get_truth_set_name(variant_class="sv"),
+            truth_set_name=get_truth_set_label(variant_class="sv"),
             include_truth_bed=lambda wc: (f"--region {get_truth_set_bed(reference=get_reference_name(), variant_class='sv')}" if get_truth_set_bed(reference=get_reference_name(), variant_class='sv') else ""),
             simprep=config[get_reference_name()]['SIMPREP_BED'],
             eval_method=lambda wc: (f"geno" if config["SVEVAL"]["eval"] == "geno" else "call")
@@ -122,7 +122,7 @@ if config.get("RUN_SVEVAL"):
                 filtered_hapdiff_sv_pga_gfase="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/structural_variants/hapdiff_{reference}/{p_k_c}_gfase/hapdiff_PGA_gfase_PASS.vcf"
             params:
                 reference=get_reference_name(),
-                truth_set_name=get_truth_set_name(variant_class="sv"),
+                truth_set_name=get_truth_set_label(variant_class="sv"),
                 include_truth_bed=lambda wc: (f"--region {get_truth_set_bed(reference=get_reference_name(), variant_class='sv')}" if get_truth_set_bed(reference=get_reference_name(), variant_class='sv') else ""),
                 simprep=config[get_reference_name()]['SIMPREP_BED'],
                 eval_method=lambda wc: (f"geno" if config["SVEVAL"]["eval"] == "geno" else "call")
@@ -164,7 +164,7 @@ if config.get("RUN_SNIFFLES"):
             filtered_sniffles_vcf="results_hs/hs-{k}{ds}/{sample_id}/SV_callers/sniffles/sniffles_{reference}/sniffles_PASS.vcf"
         params:
             reference=get_reference_name(),
-            truth_set_name=get_truth_set_name(variant_class="sv"),
+            truth_set_name=get_truth_set_label(variant_class="sv"),
             include_truth_bed=lambda wc: (f"--region {get_truth_set_bed(reference=get_reference_name(), variant_class='sv')}" if get_truth_set_bed(reference=get_reference_name(), variant_class='sv') else ""),
             simprep=config[get_reference_name()]['SIMPREP_BED'],
             eval_method=lambda wc: (f"geno" if config["SVEVAL"]["eval"] == "geno" else "call")
@@ -205,7 +205,7 @@ if config.get("RUN_CUTESV"):
             filtered_cutesv_vcf="results_hs/hs-{k}{ds}/{sample_id}/SV_callers/cuteSV/cuteSV_{reference}/cuteSV_PASS.vcf"
         params:
             reference=get_reference_name(),
-            truth_set_name=get_truth_set_name(variant_class="sv"),
+            truth_set_name=get_truth_set_label(variant_class="sv"),
             include_truth_bed=lambda wc: (f"--region {get_truth_set_bed(reference=get_reference_name(), variant_class='sv')}" if get_truth_set_bed(reference=get_reference_name(), variant_class='sv') else ""),
             simprep=config[get_reference_name()]['SIMPREP_BED'],
             eval_method=lambda wc: (f"geno" if config["SVEVAL"]["eval"] == "geno" else "call")
@@ -258,7 +258,7 @@ if config.get("RUN_BENCHMARKING") and config.get("RUN_HAPDIFF") and config.get("
             # cutesv_vs_truth_prcurve_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/benchmarking/cuteSV/sveval_{eval_method}/R_{reference}_T_{truth_set_name}{bed_suffix}/cutesv_vs_truth/sveval_out-prcurve.tsv"
         params:
             reference=get_reference_name(),
-            truth_set_name=get_truth_set_name(variant_class="sv"),
+            truth_set_name=get_truth_set_label(variant_class="sv"),
             eval_method=lambda wc: (f"geno" if config["SVEVAL"]["eval"] == "geno" else "call")
         resources:
             mem_mb=10,

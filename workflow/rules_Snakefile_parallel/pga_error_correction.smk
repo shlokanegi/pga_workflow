@@ -111,7 +111,7 @@ rule haplotype_sample_graph_for_ec_reads:
         slurm_partition=choose_partition(40)
     shell:
         """
-        vg haplotypes -v 2 -t {threads} --include-reference {params.diploid_sampling} --num-haplotypes {params.k} \
+        {VG_BIN} haplotypes -v 2 -t {threads} --include-reference {params.diploid_sampling} --num-haplotypes {params.k} \
             -i {input.graph_hapl} -k {input.kff} -g {output.sampled_ec_gbz} {input.graph_gbz} > {log} 2>&1
         """
 
@@ -129,7 +129,7 @@ rule vg_convert_graph_for_ec_reads:
 		slurm_partition=choose_partition(80)
 	shell:
 		"""
-		vg convert -t {threads} {input.sampled_ec_gbz} -p > {output.sampled_pg_vg_ec}
+		{VG_BIN} convert -t {threads} {input.sampled_ec_gbz} -p > {output.sampled_pg_vg_ec}
 		"""
 
 rule compute_snarls_for_ec_reads:
@@ -140,7 +140,7 @@ rule compute_snarls_for_ec_reads:
 	threads: 32
 	shell:
 		"""
-		vg snarls -t {threads} -T {input.sampled_ec_gbz} > {output.snarls_ec}
+		{VG_BIN} snarls -t {threads} -T {input.sampled_ec_gbz} > {output.snarls_ec}
 		"""
 
 rule generate_sampled_graph_indexes_for_ec_reads:
@@ -161,7 +161,7 @@ rule generate_sampled_graph_indexes_for_ec_reads:
 		slurm_partition=choose_partition(90)
 	shell:
 		"""
-		vg autoindex -G {input.sampled_ec_gbz} -t {threads} -p results_hs/graph/{wildcards.sample_id}/{wildcards.sample_id}-{wildcards.k}{wildcards.ds}-sampled.ec -w lr-giraffe > {log} 2>&1
+		{VG_BIN} autoindex -G {input.sampled_ec_gbz} -t {threads} -p results_hs/graph/{wildcards.sample_id}/{wildcards.sample_id}-{wildcards.k}{wildcards.ds}-sampled.ec -w lr-giraffe > {log} 2>&1
 		"""
 
 rule align_reads_with_vg_giraffe_for_ec_reads:
@@ -185,7 +185,7 @@ rule align_reads_with_vg_giraffe_for_ec_reads:
         slurm_partition="long"
     shell:
         """
-        vg giraffe -t {threads} --parameter-preset r10 -f {input.ec_fq} -Z {input.sampled_ec_gbz} -d {input.distance_index} -m {input.minimizer_index} -z {input.zipcodes} --output-format gaf 2> {log} | {input.script} | zstd > {output.alignment}
+        {VG_BIN} giraffe -t {threads} --parameter-preset r10 -f {input.ec_fq} -Z {input.sampled_ec_gbz} -d {input.distance_index} -m {input.minimizer_index} -z {input.zipcodes} --output-format gaf 2> {log} | {input.script} | zstd > {output.alignment}
         """
 
 rule parse_gaf_for_ec_reads:
@@ -219,7 +219,7 @@ if config.get("RUN_GBZ_QUERY", False):
             slurm_partition=choose_partition(3)
         shell:
             """
-            vg chains -p -o {output.chains} {input.gbz} {input.distance_index} > {log} 2>&1
+            {VG_BIN} chains -p -o {output.chains} {input.gbz} {input.distance_index} > {log} 2>&1
             """
     
     rule generate_gbz_db_for_ec_reads:
@@ -257,7 +257,7 @@ if config.get("RUN_GBZ_QUERY", False):
             """
             set -e -o pipefail
             echo "Sorting GAF and creating GBWT index..."
-            vg gamsort --progress --threads {threads} --gbwt-output {output.gbwt} --gaf-input {input.combined_gaf} | bgzip --threads 16 > {output.gaf}
+            {VG_BIN} gamsort --progress --threads {threads} --gbwt-output {output.gbwt} --gaf-input {input.combined_gaf} | bgzip --threads 16 > {output.gaf}
             
             echo "Creating GAF database..."
             gaf2db -o {output.gaf_db} -g {output.gbwt} --block-size 10 {output.gaf}
@@ -347,10 +347,10 @@ if config.get("RUN_GBZ_QUERY", False):
                 --gaf-base {params.db_prefix}-alignments-combined.processed.ec.sorted.gaf.db \
                 --gaf-output {params.chunk_files_prefix}.subgraph.gaf {params.db_prefix}-sampled.ec.gbz.db > {params.chunk_files_prefix}.subgraph.gfa 2>> {log}
             
-            vg convert -g {params.chunk_files_prefix}.subgraph.gfa -p > {params.chunk_files_prefix}.subgraph.pg.vg 2>> {log}
+            {VG_BIN} convert -g {params.chunk_files_prefix}.subgraph.gfa -p > {params.chunk_files_prefix}.subgraph.pg.vg 2>> {log}
             rm -rf {params.chunk_files_prefix}.subgraph.gfa
             
-            vg index {params.chunk_files_prefix}.subgraph.pg.vg --threads {threads} --dist-name {params.chunk_files_prefix}.subgraph.pg.dist 2>> {log}
+            {VG_BIN} index {params.chunk_files_prefix}.subgraph.pg.vg --threads {threads} --dist-name {params.chunk_files_prefix}.subgraph.pg.dist 2>> {log}
 
             echo "Copying outputs to results directory..." >> {log}
             mkdir -p results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/ec/{wildcards.chunk_id}/query
@@ -510,7 +510,7 @@ else:
         threads: 64
         shell:
             """
-            vg gamsort -t {threads} -p -G {input.combined_gaf} | bgzip -c > {output.sorted_gaf}
+            {VG_BIN} gamsort -t {threads} -p -G {input.combined_gaf} | bgzip -c > {output.sorted_gaf}
             tabix -@ {threads} -p gaf {output.sorted_gaf}
             """
 
@@ -538,10 +538,10 @@ else:
             slurm_partition=choose_partition(100)
         shell:
             """
-            vg chunk -a {input.sorted_gaf_ec} -F -g -x {input.sampled_gbz_ec} -p {params.region} -S {input.snarls_ec} --trace -t {threads} -b {params.prefix} > {output.subgraph_vg_ec}
+            {VG_BIN} chunk -a {input.sorted_gaf_ec} -F -g -x {input.sampled_gbz_ec} -p {params.region} -S {input.snarls_ec} --trace -t {threads} -b {params.prefix} > {output.subgraph_vg_ec}
             mv {params.prefix}{params.region_underscore}.gaf {output.chunked_gaf_ec}
-            vg convert -p {output.subgraph_vg_ec} > {output.subgraph_pg_vg_ec}
-            vg convert -f {output.subgraph_pg_vg_ec} > {output.subgraph_pg_gfa_ec}
+            {VG_BIN} convert -p {output.subgraph_vg_ec} > {output.subgraph_pg_vg_ec}
+            {VG_BIN} convert -f {output.subgraph_pg_vg_ec} > {output.subgraph_pg_gfa_ec}
             """
 
     rule annotate_gam_gaf_with_refpos_for_ec_reads:
@@ -559,9 +559,9 @@ else:
         shell:
             """
             sort {input.chunked_gaf_ec} | uniq > {output.chunked_gaf_uniq}
-            vg convert --gaf-to-gam {output.chunked_gaf_uniq} {input.sampled_gbz_ec} > {output.chunked_gam}
-            vg annotate -x {input.sampled_gbz_ec} -a {output.chunked_gam} -p -P -t {threads} > {output.annotated_gam}
-            vg view -a {output.annotated_gam} -j | python {input.script} --gaf {output.chunked_gaf_uniq} --output {output.annotated_gaf}
+            {VG_BIN} convert --gaf-to-gam {output.chunked_gaf_uniq} {input.sampled_gbz_ec} > {output.chunked_gam}
+            {VG_BIN} annotate -x {input.sampled_gbz_ec} -a {output.chunked_gam} -p -P -t {threads} > {output.annotated_gam}
+            {VG_BIN} view -a {output.annotated_gam} -j | python {input.script} --gaf {output.chunked_gaf_uniq} --output {output.annotated_gaf}
             """
 
     rule vg_index_dist_for_ec_reads:
@@ -574,7 +574,7 @@ else:
         threads: 16
         shell:
             """
-            vg index {input.subgraph_pg_vg_ec} --threads {threads} --dist-name {output.subgraph_pg_dist_ec}
+            {VG_BIN} index {input.subgraph_pg_vg_ec} --threads {threads} --dist-name {output.subgraph_pg_dist_ec}
             """
 
     rule generate_anchors_dictionary_for_ec_reads:

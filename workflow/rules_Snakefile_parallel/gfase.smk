@@ -43,6 +43,7 @@ if config["RUN_GFASE"]:
         shell:
             """
             rm -rf {params.gfase_output_dir}
+            rm -f {input.shasta_assembly_diploid_gfa}i
             {params.gfase_bin} -i {input.hic_to_asm_bam} -g {input.shasta_assembly_diploid_gfa} -o {params.gfase_output_dir} -m 1 --use_homology -t {threads} > {log} 2>&1
             """
 
@@ -182,6 +183,91 @@ if config["RUN_GFASE"]:
                 --pixelsPerMb 100 --minAlignmentQuality 1 --minAlignmentLength 0
             """
 
+    # rule call_svs_with_hapdiff_with_gfase_assemblies_against_hg002_reference:
+    #     output:
+    #         sv_vcf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/gfase/{p_k_c}/hapdiff_hg002/hapdiff_phased.vcf.gz"
+    #     input:
+    #         gfase_asm0_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/gfase/{p_k_c}/{p_k_c}_asm0.fasta",
+    #         gfase_asm1_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/gfase/{p_k_c}/{p_k_c}_asm1.fasta"
+    #     params:
+    #         hg002_reference=config["HG002v1_1_ref"],
+    #         hapdiff_output_dir="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/gfase/{p_k_c}/hapdiff_hg002"
+    #     threads: 64
+    #     container: "docker://mkolmogo/hapdiff:0.9"
+    #     log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/gfase/call_svs_with_hapdiff_with_gfase_assemblies_against_hg002_reference_{p_k_c}.log"
+    #     benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/gfase/call_svs_with_hapdiff_with_gfase_assemblies_against_hg002_reference_{p_k_c}.benchmark.txt"
+    #     resources:
+    #         mem_mb=32000,
+    #         cores=64,
+    #         slurm_partition="medium"
+    #     shell:
+    #         """
+    #         hapdiff.py --reference {params.hg002_reference} --pat {input.gfase_asm0_fasta} --mat {input.gfase_asm1_fasta} --out-dir {params.hapdiff_output_dir} -t {threads} > {log} 2>&1
+    #         """
+
+    ################################################################################
+    # Clip censat from GFASSE assembly PAF
+    ################################################################################
+    rule clip_censats_from_gfase_assembly_paf:
+        output:
+            censat_clipped_paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/gfase/{p_k_c}/asm_alignment/{p_k_c}_asm_all_to_hg002_minimap_asm10.paf_censat_clipped.paf"
+        input:
+            script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/clip_censats_from_paf.py",
+            asm_all_paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/gfase/{p_k_c}/asm_alignment/{p_k_c}_asm_all_to_hg002_minimap_asm10.paf",
+            censat_bed=config["HG002v1_1_censat_bed"],
+        params:
+            skip_chroms=f"--skip-chrs {','.join(SKIP_CHROMOSOMES)}" if SKIP_CHROMOSOMES else ""
+        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/gfase/clip_censats_from_gfase_assembly_paf_{p_k_c}.benchmark.txt"
+        log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/gfase/clip_censats_from_gfase_assembly_paf_{p_k_c}.log"
+        resources:
+            mem_mb=1000,
+            cores=1,
+            slurm_partition="short"
+        shell:
+            """
+            python {input.script} {input.asm_all_paf} {input.censat_bed} -o {output.censat_clipped_paf} {params.skip_chroms} > {log} 2>&1
+            """
+    
+    if config.get("RUN_SV_DEBUGGING"):
+        rule get_svs_from_gfase_assembly_paf_against_hg002:
+            output:
+                svs_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/gfase/{p_k_c}/asm_alignment/{p_k_c}_asm_all_to_hg002_minimap_asm10.paf_censat_clipped.svs.all.tsv"
+            input:
+                script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/call_svs_from_paf.py",
+                censat_clipped_paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/gfase/{p_k_c}/asm_alignment/{p_k_c}_asm_all_to_hg002_minimap_asm10.paf_censat_clipped.paf"
+            resources:
+                mem_mb=1000,
+                cores=1,
+                slurm_partition="short"
+            shell:
+                """
+                outdir=$(dirname {output.svs_tsv})
+                prefix="$outdir/$(basename {input.censat_clipped_paf} .paf)"
+
+                python {input.script} {input.censat_clipped_paf} -o "$prefix" --min-size 50 --ref-name hg002v1.1
+                """
+
+
+    rule align_censat_clipped_gfase_assembly_to_reference_stats_with_analysePaf:
+        output:
+            censat_clipped_paf_analysepaf_stats="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/gfase/{p_k_c}/asm_alignment/{p_k_c}_asm_all_to_hg002_minimap_asm10.paf_censat_clipped.paf_analysepaf_stats.tsv"
+        input:
+            censat_clipped_paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/gfase/{p_k_c}/asm_alignment/{p_k_c}_asm_all_to_hg002_minimap_asm10.paf_censat_clipped.paf"
+        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/gfase/align_censat_clipped_gfase_assembly_to_reference_stats_with_analysePaf_{p_k_c}.benchmark.txt"
+        log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/gfase/align_censat_clipped_gfase_assembly_to_reference_stats_with_analysePaf_{p_k_c}.log"
+        resources:
+            mem_mb=10000,
+            cores=1,
+            slurm_partition="short"
+        shell:
+            """
+            # analysePaf
+            /private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/analysePaf/build/analyzePaf \
+                --input {input.censat_clipped_paf} \
+                --output {input.censat_clipped_paf}_analysepaf \
+                --pixelsPerMb 10 --minAlignmentQuality 1 --minAlignmentLength 0
+            """
+
     rule align_gfase_ALL_assembly_to_reference_get_bam_bai:
         output:
             bam="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/gfase/{p_k_c}/asm_alignment/{p_k_c}_asm_all_to_hg002_minimap_asm10.bam",
@@ -208,6 +294,9 @@ if config["RUN_GFASE"]:
                 samtools index {output.bam} {output.bai}
             """
 
+    ################################################################################
+    # Get coverage stats for GFASSE assembly
+    ################################################################################
     rule get_whole_genome_assembly_coverage_stats_for_gfase_assembly:
         output:
             assembly_stats="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/gfase/{p_k_c}/coverage_stats/{p_k_c}_asm_all_to_hg002_minimap_asm10_assembly_stats.tsv",

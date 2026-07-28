@@ -44,20 +44,20 @@ rule prepare_haplotype_sampling_for_ec_reads:
     shell:
         """
         echo "------Haplotype sampling of HG2 graph------"
-        vg haplotypes -v 2 -t {threads} --include-reference {params.diploid_sampling} --num-haplotypes {params.k} \
+        {VG_BIN} haplotypes -v 2 -t {threads} --include-reference {params.diploid_sampling} --num-haplotypes {params.k} \
             -i {input.graph_hapl} -k {input.kff} -g {output.sampled_ec_gbz} {input.graph_gbz}
 
         echo "------Convert the sampled HG2 graph to a PGVG graph------"
-        vg convert -t {threads} {output.sampled_ec_gbz} -p > {output.sampled_pg_vg_ec}
+        {VG_BIN} convert -t {threads} {output.sampled_ec_gbz} -p > {output.sampled_pg_vg_ec}
 
         echo "------Compute snarls for the sampled HG2 graph------"
-        vg snarls -t {threads} -T {output.sampled_ec_gbz} > {output.snarls_ec}
+        {VG_BIN} snarls -t {threads} -T {output.sampled_ec_gbz} > {output.snarls_ec}
 
         echo "------Align reads to the sampled HG2 graph------"
-        vg giraffe -t {threads} -b r10 -f {input.ec_fq} -Z {output.sampled_ec_gbz} --output-format gaf 2>> {log} | {input.awk_script} > {output.alignment_gaf}
+        {VG_BIN} giraffe -t {threads} -b r10 -f {input.ec_fq} -Z {output.sampled_ec_gbz} --output-format gaf 2>> {log} | {input.awk_script} > {output.alignment_gaf}
 
         echo "------Sort and index the alignment file------"
-        vg gamsort -t {threads} -p -G {output.alignment_gaf} | bgzip -c > {output.alignment_gaf_sorted}
+        {VG_BIN} gamsort -t {threads} -p -G {output.alignment_gaf} | bgzip -c > {output.alignment_gaf_sorted}
         tabix -@ {threads} -p gaf {output.alignment_gaf_sorted}
         """
 
@@ -79,7 +79,7 @@ if config.get("RUN_GBZ_QUERY", False):
             slurm_partition=choose_partition(3)
         shell:
             """
-            vg chains -p -o {output.chains} {input.gbz} {input.distance_index} > {log} 2>&1
+            {VG_BIN} chains -p -o {output.chains} {input.gbz} {input.distance_index} > {log} 2>&1
             """
     
     rule generate_gbz_db_for_ec_reads:
@@ -117,7 +117,7 @@ if config.get("RUN_GBZ_QUERY", False):
             """
             set -e -o pipefail
             echo "Sorting GAF and creating GBWT index..."
-            vg gamsort --progress --threads {threads} --gbwt-output {output.gbwt} --gaf-input {input.combined_gaf} | bgzip --threads 16 > {output.gaf}
+            {VG_BIN} gamsort --progress --threads {threads} --gbwt-output {output.gbwt} --gaf-input {input.combined_gaf} | bgzip --threads 16 > {output.gaf}
             
             echo "Creating GAF database..."
             gaf2db -o {output.gaf_db} -g {output.gbwt} --block-size 10 {output.gaf}
@@ -151,8 +151,8 @@ if config.get("RUN_GBZ_QUERY", False):
                 f"--gaf-base {input.gaf_db} --gaf-output {output.subgraph_gaf} {input.gbz_db} > {output.subgraph_gfa} 2>> {log}"
             )
             subprocess.run(query_cmd, shell=True, check=True)
-            subprocess.run(f"vg convert -g {output.subgraph_gfa} -p > {output.subgraph_pg_vg}", shell=True, check=True)        
-            subprocess.run(f"vg index {output.subgraph_pg_vg} --threads {threads} --dist-name {output.subgraph_pg_dist}", shell=True, check=True)
+            subprocess.run(f"{VG_BIN} convert -g {output.subgraph_gfa} -p > {output.subgraph_pg_vg}", shell=True, check=True)        
+            subprocess.run(f"{VG_BIN} index {output.subgraph_pg_vg} --threads {threads} --dist-name {output.subgraph_pg_dist}", shell=True, check=True)
 
     if not config.get("USE_FULL_GRAPH"):
 
@@ -282,11 +282,11 @@ else:
         shell:
             """
             mkdir -p results_hs/hs-{wildcards.k}/{wildcards.sample_id}/{wildcards.region_id}/ec/chunk
-            vg chunk -a {input.sorted_gaf_ec} -F -g -x {input.sampled_gbz_ec} -p {params.region} -S {input.snarls_ec} --trace -t {threads} -b {params.prefix} > {output.subgraph_vg_ec} 2> {log}
+            {VG_BIN} chunk -a {input.sorted_gaf_ec} -F -g -x {input.sampled_gbz_ec} -p {params.region} -S {input.snarls_ec} --trace -t {threads} -b {params.prefix} > {output.subgraph_vg_ec} 2> {log}
             mv {params.prefix}{params.region_underscore}.gaf {output.chunked_gaf_ec}
-            vg convert -p {output.subgraph_vg_ec} > {output.subgraph_pg_vg_ec}
-            vg convert -f {output.subgraph_pg_vg_ec} > {output.subgraph_pg_gfa_ec}
-            vg index -t {threads} {output.subgraph_pg_vg_ec} --dist-name {output.subgraph_pg_dist_ec}
+            {VG_BIN} convert -p {output.subgraph_vg_ec} > {output.subgraph_pg_vg_ec}
+            {VG_BIN} convert -f {output.subgraph_pg_vg_ec} > {output.subgraph_pg_gfa_ec}
+            {VG_BIN} index -t {threads} {output.subgraph_pg_vg_ec} --dist-name {output.subgraph_pg_dist_ec}
             """
 
     rule generate_anchors_dictionary_for_ec_reads:

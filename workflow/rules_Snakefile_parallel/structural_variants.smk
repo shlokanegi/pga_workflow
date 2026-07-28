@@ -4,7 +4,6 @@ if config.get("RUN_HAPDIFF"):
             hapdiff_phased_vcf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/structural_variants/hapdiff_{reference}{trf_wc}/{p_k_c}/hapdiff_phased.vcf.gz"
         input:
             reference_path=get_reference_path(),
-            # trf_bed=get_reference_trf_bed_for_hapdiff(get_reference_name()),
             pseudo_hap1_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.pseudo_hap1.fasta",
             pseudo_hap2_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/combined/combined_merged_assembly_{p_k_c}.pseudo_hap2.fasta"
         params:
@@ -36,7 +35,10 @@ if config.get("RUN_HAPDIFF"):
         params:
             reference=get_reference_name(),
             censat_bed=f"--censat-bed {config[get_reference_name()]['CENSAT_BED']}" if get_reference_name() == "CHM13" else "",
+            censat_flank=f"--censat-flank {int(config.get('CENSAT_FLANK', 0))}" if int(config.get('CENSAT_FLANK', 0)) > 0 else "",
             skip_chrs=f"--skip-chrs {','.join(SKIP_CHROMOSOMES)}" if len(SKIP_CHROMOSOMES) > 0 else "",
+            min_sv_len="--min-sv-len 0",
+            disable_genotype_filter="--disable-genotype-filter",
             out_prefix="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/structural_variants/hapdiff_{reference}{trf_wc}/{p_k_c}/hapdiff_PGA"
         log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/structural_variants/hapdiff_{reference}{trf_wc}/hapdiff_{p_k_c}_get_vcf_stats.log"
         benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/structural_variants/hapdiff_{reference}{trf_wc}/hapdiff_{p_k_c}_get_vcf_stats.benchmark.txt"
@@ -50,7 +52,7 @@ if config.get("RUN_HAPDIFF"):
             hapdiff_unphased_vcf="$hapdiff_out_dir/hapdiff_unphased.vcf.gz"
             
             echo "Running SV VCF stats script..."
-            {input.sv_vcf_stats_script} "$hapdiff_unphased_vcf" --out-prefix {params.out_prefix} {params.censat_bed} {params.skip_chrs} > {log} 2>&1
+            {input.sv_vcf_stats_script} "$hapdiff_unphased_vcf" --out-prefix {params.out_prefix} {params.censat_bed} {params.censat_flank} {params.skip_chrs} {params.min_sv_len} {params.disable_genotype_filter} > {log} 2>&1
             
             echo "BGZipping and indexing filtered PGA VCF..."
             bgzip -c {output.filtered_pga_vcf} > {output.filtered_pga_vcf}.gz
@@ -99,7 +101,10 @@ if config.get("RUN_HAPDIFF"):
             params:
                 reference=get_reference_name(),
                 censat_bed=f"--censat-bed {config[get_reference_name()]['CENSAT_BED']}" if get_reference_name() == "CHM13" else "",
+                censat_flank=f"--censat-flank {int(config.get('CENSAT_FLANK', 0))}" if int(config.get('CENSAT_FLANK', 0)) > 0 else "",
                 skip_chrs=f"--skip-chrs {','.join(SKIP_CHROMOSOMES)}" if len(SKIP_CHROMOSOMES) > 0 else "",
+                min_sv_len="--min-sv-len 0",
+                disable_genotype_filter="--disable-genotype-filter",
                 out_prefix="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/structural_variants/hapdiff_{reference}{trf_wc}/{p_k_c}_gfase/hapdiff_PGA_gfase"
             log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/structural_variants/hapdiff_{reference}{trf_wc}/hapdiff_{p_k_c}_gfase_get_vcf_stats.log"
             benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/structural_variants/hapdiff_{reference}{trf_wc}/hapdiff_{p_k_c}_gfase_get_vcf_stats.benchmark.txt"
@@ -113,7 +118,7 @@ if config.get("RUN_HAPDIFF"):
                 hapdiff_unphased_vcf="$hapdiff_out_dir/hapdiff_unphased.vcf.gz"
                 
                 echo "Running SV VCF stats script..."
-                {input.sv_vcf_stats_script} "$hapdiff_unphased_vcf" --out-prefix {params.out_prefix} {params.censat_bed} {params.skip_chrs} > {log} 2>&1
+                {input.sv_vcf_stats_script} "$hapdiff_unphased_vcf" --out-prefix {params.out_prefix} {params.censat_bed} {params.censat_flank} {params.skip_chrs} {params.min_sv_len} {params.disable_genotype_filter} > {log} 2>&1
                 
                 echo "BGZipping and indexing filtered PGA VCF..."
                 bgzip -c {output.filtered_pga_vcf} > {output.filtered_pga_vcf}.gz
@@ -155,6 +160,7 @@ if config.get("RUN_SNIFFLES"):
         params:
             reference=get_reference_name(),
             censat_bed=f"--censat-bed {config[get_reference_name()]['CENSAT_BED']}" if get_reference_name() == "CHM13" else "",
+            censat_flank=f"--censat-flank {int(config.get('CENSAT_FLANK', 0))}" if int(config.get('CENSAT_FLANK', 0)) > 0 else "",
             skip_chrs=f"--skip-chrs {','.join(SKIP_CHROMOSOMES)}" if len(SKIP_CHROMOSOMES) > 0 else "",
             out_prefix="results_hs/hs-{k}{ds}/{sample_id}/SV_callers/sniffles/sniffles_{reference}{trf_wc}/sniffles"
         log: "logs/{sample_id}/hs-{k}{ds}/SV_callers/sniffles/sniffles_{reference}{trf_wc}/sniffles_get_vcf_stats.log"
@@ -168,7 +174,7 @@ if config.get("RUN_SNIFFLES"):
             sniffles_out_dir=$(dirname {input.sniffles_vcf})
 
             echo "Running SV VCF stats script..."
-            {input.sv_vcf_stats_script} {input.sniffles_vcf} --out-prefix {params.out_prefix} {params.censat_bed} {params.skip_chrs} > {log} 2>&1
+            {input.sv_vcf_stats_script} {input.sniffles_vcf} --out-prefix {params.out_prefix} {params.censat_bed} {params.censat_flank} {params.skip_chrs} > {log} 2>&1
 
             echo "BGZipping and indexing filtered sniffles VCF..."
             bgzip -c {output.filtered_sniffles_vcf} > {output.filtered_sniffles_vcf}.gz
@@ -212,6 +218,7 @@ if config.get("RUN_CUTESV"):
         params:
             reference=get_reference_name(),
             censat_bed=f"--censat-bed {config[get_reference_name()]['CENSAT_BED']}" if get_reference_name() == "CHM13" else "",
+            censat_flank=f"--censat-flank {int(config.get('CENSAT_FLANK', 0))}" if int(config.get('CENSAT_FLANK', 0)) > 0 else "",
             skip_chrs=f"--skip-chrs {','.join(SKIP_CHROMOSOMES)}" if len(SKIP_CHROMOSOMES) > 0 else "",
             out_prefix="results_hs/hs-{k}{ds}/{sample_id}/SV_callers/cuteSV/cuteSV_{reference}/cuteSV"
         log: "logs/{sample_id}/hs-{k}{ds}/SV_callers/cuteSV/cuteSV_{reference}/cuteSV_get_vcf_stats.log"
@@ -225,7 +232,7 @@ if config.get("RUN_CUTESV"):
             cuteSV_out_dir=$(dirname {input.cuteSV_vcf})
 
             echo "Running SV VCF stats script..."
-            {input.sv_vcf_stats_script} {input.cuteSV_vcf} --out-prefix {params.out_prefix} {params.censat_bed} {params.skip_chrs} > {log} 2>&1
+            {input.sv_vcf_stats_script} {input.cuteSV_vcf} --out-prefix {params.out_prefix} {params.censat_bed} {params.censat_flank} {params.skip_chrs} > {log} 2>&1
 
             echo "BGZipping and indexing filtered cuteSV VCF..."
             bgzip -c {output.filtered_cuteSV_vcf} > {output.filtered_cuteSV_vcf}.gz

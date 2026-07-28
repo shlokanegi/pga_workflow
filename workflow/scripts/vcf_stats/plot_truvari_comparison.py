@@ -1,10 +1,43 @@
 #!/usr/bin/env python
 
 import argparse
+import hashlib
 import json
 import matplotlib.pyplot as plt
 import numpy as np
 import sys
+
+# Stable color mapping: colors are chosen by label, not by input order.
+# This prevents colors from shifting when plotting a subset.
+LABEL_COLOR_MAP = {
+    "Hapdiff (PGA)": "#1C3F94",
+    "Hapdiff (Hifiasm_noEC)": "#7497C3",
+    "Hapdiff (Hifiasm)": "#D79051",
+    "Hapdiff (Hifiasm_HiC)": "#E37D7E",
+    "Hapdiff (PGA_gfase)": "#2ca02c",
+    "Hapdiff (Shasta0_HapDup)": "#8c564b",
+    "Sniffles": "#9467bd",
+    "CuteSV": "#17becf",
+}
+
+FALLBACK_PALETTE = [
+    "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
+    "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
+]
+
+
+def _normalized_label(label: str) -> str:
+    return (label or "").strip()
+
+
+def color_for_label(label: str) -> str:
+    norm = _normalized_label(label)
+    if norm in LABEL_COLOR_MAP:
+        return LABEL_COLOR_MAP[norm]
+    # Deterministic fallback based on label hash
+    h = hashlib.md5(norm.encode("utf-8")).hexdigest()
+    idx = int(h[:8], 16) % len(FALLBACK_PALETTE)
+    return FALLBACK_PALETTE[idx]
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Plot Truvari SV Benchmarks.")
@@ -61,8 +94,6 @@ def main():
         ('gt_accuracy', 'Genotype accuracy')
     ]
     
-    colors = ['#1C3F94', '#7497C3', '#D79051', '#E37D7E', '#2ca02c', '#9467bd', "#8c564b"]
-    
     # 2. Setup Plot
     fig, axes = plt.subplots(1, 4, figsize=(10, 6), sharey=True)
     plt.subplots_adjust(wspace=0.1) 
@@ -80,7 +111,7 @@ def main():
             val = res[metric_key]
             
             # Draw Bar
-            ax.bar(i, val, color=colors[i % len(colors)], width=0.8)
+            ax.bar(i, val, color=color_for_label(res["label"]), width=0.8)
             
             # Label on TOP (Value)
             ax.text(i, val + 0.015, f"{val:.3f}", 
@@ -114,7 +145,7 @@ def main():
             ax.tick_params(axis='y', labelsize=11)
 
     # 4. Legend and Title
-    patches = [plt.Rectangle((0,0),1,1, color=colors[i % len(colors)]) for i in range(len(results))]
+    patches = [plt.Rectangle((0, 0), 1, 1, color=color_for_label(r["label"])) for r in results]
     labels = [r['label'] for r in results]
     
     # Position legend just below the title area

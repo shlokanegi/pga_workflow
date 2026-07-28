@@ -90,7 +90,7 @@ rule haplotype_sample_graph:
         slurm_partition=choose_partition(40)
     shell:
         """
-        vg haplotypes -v 2 -t {threads} --include-reference {params.diploid_sampling} --num-haplotypes {params.k} \
+        {VG_BIN} haplotypes -v 2 -t {threads} --include-reference {params.diploid_sampling} --num-haplotypes {params.k} \
             -i {input.graph_hapl} -k {input.kff} -g {output.sampled_gbz} {input.graph_gbz} > {log} 2>&1
         """
 
@@ -108,7 +108,7 @@ rule vg_convert_graph:
 		slurm_partition=choose_partition(80)
 	shell:
 		"""
-		vg convert -t {threads} {input.sampled_gbz} -p > {output.sampled_pg_vg}
+		{VG_BIN} convert -t {threads} {input.sampled_gbz} -p > {output.sampled_pg_vg}
 		"""
 
 rule compute_snarls:
@@ -119,7 +119,7 @@ rule compute_snarls:
 	threads: 32
 	shell:
 		"""
-		vg snarls -t {threads} -T {input.sampled_gbz} > {output.snarls}
+		{VG_BIN} snarls -t {threads} -T {input.sampled_gbz} > {output.snarls}
 		"""
 
 rule generate_sampled_graph_indexes:
@@ -140,7 +140,7 @@ rule generate_sampled_graph_indexes:
 		slurm_partition=choose_partition(90)
 	shell:
 		"""
-		vg autoindex -G {input.sampled_gbz} -t {threads} -p results_hs/graph/{wildcards.sample_id}/{wildcards.sample_id}-{wildcards.k}{wildcards.ds}-sampled -w lr-giraffe > {log} 2>&1
+		{VG_BIN} autoindex -G {input.sampled_gbz} -t {threads} -p results_hs/graph/{wildcards.sample_id}/{wildcards.sample_id}-{wildcards.k}{wildcards.ds}-sampled -w lr-giraffe > {log} 2>&1
 		"""
 
 rule align_reads_with_vg_giraffe:
@@ -152,7 +152,7 @@ rule align_reads_with_vg_giraffe:
         distance_index="results_hs/graph/{sample_id}/{sample_id}-{k}{ds}-sampled.dist",
         minimizer_index="results_hs/graph/{sample_id}/{sample_id}-{k}{ds}-sampled.longread.withzip.min",
         zipcodes="results_hs/graph/{sample_id}/{sample_id}-{k}{ds}-sampled.longread.zipcodes",
-        ont_r10_sequence="/private/groups/migalab/kkyriaki/experiments/data/GIAB_2025/HG002/{sample_id}/{sample_id}.fastq"
+        ont_r10_sequence=get_ont_r10_fastq
     benchmark:
         "benchmarks/{sample_id}/hs-{k}{ds}/align_reads_with_vg_giraffe.benchmark.txt"
     log:
@@ -164,7 +164,7 @@ rule align_reads_with_vg_giraffe:
         slurm_partition=choose_partition(759)
     shell:
         """
-        vg giraffe -t {threads} --parameter-preset r10 -f {input.ont_r10_sequence} -Z {input.sampled_gbz} -d {input.distance_index} -m {input.minimizer_index} -z {input.zipcodes} --output-format gaf 2> {log} | {input.script} | zstd > {output.alignment}
+        {VG_BIN} giraffe -t {threads} --parameter-preset r10 -f {input.ont_r10_sequence} -Z {input.sampled_gbz} -d {input.distance_index} -m {input.minimizer_index} -z {input.zipcodes} --output-format gaf 2> {log} | {input.script} | zstd > {output.alignment}
         """
 
 rule parse_gaf:
@@ -197,7 +197,7 @@ if config.get("RUN_GBZ_QUERY", False):
             slurm_partition=choose_partition(3)
         shell:
             """
-            vg chains -p -o {output.chains} {input.gbz} {input.distance_index} > {log} 2>&1
+            {VG_BIN} chains -p -o {output.chains} {input.gbz} {input.distance_index} > {log} 2>&1
             """
     
     rule generate_gbz_db:
@@ -235,7 +235,7 @@ if config.get("RUN_GBZ_QUERY", False):
             """
             set -e -o pipefail
             echo "Sorting GAF and creating GBWT index..."
-            vg gamsort --progress --threads {threads} --gbwt-output {output.gbwt} --gaf-input {input.combined_gaf} | bgzip --threads 16 > {output.gaf}
+            {VG_BIN} gamsort --progress --threads {threads} --gbwt-output {output.gbwt} --gaf-input {input.combined_gaf} | bgzip --threads 16 > {output.gaf}
             
             echo "Creating GAF database..."
             gaf2db -o {output.gaf_db} -g {output.gbwt} --block-size 10 {output.gaf}
@@ -254,26 +254,43 @@ if config.get("RUN_GBZ_QUERY", False):
         params:
             contig=config['region']['chromosome'],
             interval=config['region']['start'] + ".." + config['region']['end'],
+            tmp_prefix=lambda wildcards: config['TMPDIR'] + f"/{wildcards.sample_id}-{wildcards.k}{wildcards.ds}-{wildcards.region_id}-query"
         benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/query_gbz_gaf_db.benchmark.txt"
         log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/query_gbz_gaf_db.log"
         threads: 16
         resources:
-            mem_mb=lambda wildcards, input, attempt: get_mem_mb(input, buffer_factor=1.2, min_mb=500),
-            runtime=300*60,
-            slurm_partition=choose_partition(300)
-        shadow: "copy-minimal"
-        run:
-            import subprocess
-            # query the given interval to get the reads and subgraph
-            query_cmd = (
-                f"query --sample CHM13 --contig {params.contig} --context 0 --snarls --interval {params.interval} "
-                f"--gaf-base {input.gaf_db} --gaf-output {output.subgraph_gaf} {input.gbz_db} > {output.subgraph_gfa} 2>> {log}"
-            )
-            subprocess.run(query_cmd, shell=True, check=True)
-            
-            # Redirecting stderr to the log file for better debugging.
-            subprocess.run(f"vg convert -g {output.subgraph_gfa} -p > {output.subgraph_pg_vg} 2>> {log}", shell=True, check=True)        
-            subprocess.run(f"vg index {output.subgraph_pg_vg} --threads {threads} --dist-name {output.subgraph_pg_dist} 2>> {log}", shell=True, check=True)
+            mem_mb=15000,
+            disk_mb=15000,
+            slurm_partition="short"
+        shell:
+            """
+            set -exo pipefail
+
+            echo "Staging databases to tmpdir..." > {log}
+            rsync -av --progress {input.gbz_db} {config[TMPDIR]}/{wildcards.sample_id}-{wildcards.k}{wildcards.ds}-sampled.gbz.db 2>> {log}
+            rsync -av --progress {input.gaf_db} {config[TMPDIR]}/{wildcards.sample_id}-{wildcards.k}{wildcards.ds}-alignments-combined.processed.sorted.gaf.db 2>> {log}
+
+            echo "Querying the given interval to get the reads and subgraph..." >> {log}
+            query --sample CHM13 --contig {params.contig} --context 0 --snarls --interval {params.interval} \
+                --gaf-base {config[TMPDIR]}/{wildcards.sample_id}-{wildcards.k}{wildcards.ds}-alignments-combined.processed.sorted.gaf.db \
+                --gaf-output {params.tmp_prefix}.subgraph.gaf {config[TMPDIR]}/{wildcards.sample_id}-{wildcards.k}{wildcards.ds}-sampled.gbz.db > {params.tmp_prefix}.subgraph.gfa 2>> {log}
+
+            echo "Converting GFA to pg.vg..." >> {log}
+            {VG_BIN} convert -g {params.tmp_prefix}.subgraph.gfa -p > {params.tmp_prefix}.subgraph.pg.vg 2>> {log}
+
+            echo "Building distance index..." >> {log}
+            {VG_BIN} index {params.tmp_prefix}.subgraph.pg.vg --threads {threads} --dist-name {params.tmp_prefix}.subgraph.pg.dist 2>> {log}
+
+            echo "Copying outputs to results directory..." >> {log}
+            mkdir -p results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/query
+            rsync -av --progress {params.tmp_prefix}.subgraph.gaf {output.subgraph_gaf} 2>> {log}
+            rsync -av --progress {params.tmp_prefix}.subgraph.gfa {output.subgraph_gfa} 2>> {log}
+            rsync -av --progress {params.tmp_prefix}.subgraph.pg.vg {output.subgraph_pg_vg} 2>> {log}
+            rsync -av --progress {params.tmp_prefix}.subgraph.pg.dist {output.subgraph_pg_dist} 2>> {log}
+
+            echo "Cleaning up tmpdir..." >> {log}
+            rm -rf {params.tmp_prefix}.subgraph.* 2>> {log}
+            """
 
     if not config.get("USE_FULL_GRAPH"):
 
@@ -426,7 +443,7 @@ else:
         threads: 64
         shell:
             """
-            vg gamsort -t {threads} -p -G {input.combined_gaf} | bgzip -c > {output.sorted_gaf}
+            {VG_BIN} gamsort -t {threads} -p -G {input.combined_gaf} | bgzip -c > {output.sorted_gaf}
             tabix -@ {threads} -p gaf {output.sorted_gaf}
             """
 
@@ -454,10 +471,10 @@ else:
             slurm_partition=choose_partition(100)
         shell:
             """
-            vg chunk -a {input.sorted_gaf} -F -g -x {input.sampled_gbz} -p {params.region} -S {input.snarls} --trace -t {threads} -b {params.prefix} > {output.subgraph_vg}
+            {VG_BIN} chunk -a {input.sorted_gaf} -F -g -x {input.sampled_gbz} -p {params.region} -S {input.snarls} --trace -t {threads} -b {params.prefix} > {output.subgraph_vg}
             mv {params.prefix}{params.region_underscore}.gaf {output.chunked_gaf}
-            vg convert -p {output.subgraph_vg} > {output.subgraph_pg_vg}
-            vg convert -f {output.subgraph_pg_vg} > {output.subgraph_pg_gfa}
+            {VG_BIN} convert -p {output.subgraph_vg} > {output.subgraph_pg_vg}
+            {VG_BIN} convert -f {output.subgraph_pg_vg} > {output.subgraph_pg_gfa}
             """
 
     rule annotate_gam_gaf_with_refpos:
@@ -475,9 +492,9 @@ else:
         shell:
             """
             sort {input.chunked_gaf} | uniq > {output.chunked_gaf_uniq}
-            vg convert --gaf-to-gam {output.chunked_gaf_uniq} {input.sampled_gbz} > {output.chunked_gam}
-            vg annotate -x {input.sampled_gbz} -a {output.chunked_gam} -p -P -t {threads} > {output.annotated_gam}
-            vg view -a {output.annotated_gam} -j | python {input.script} --gaf {output.chunked_gaf_uniq} --output {output.annotated_gaf}
+            {VG_BIN} convert --gaf-to-gam {output.chunked_gaf_uniq} {input.sampled_gbz} > {output.chunked_gam}
+            {VG_BIN} annotate -x {input.sampled_gbz} -a {output.chunked_gam} -p -P -t {threads} > {output.annotated_gam}
+            {VG_BIN} view -a {output.annotated_gam} -j | python {input.script} --gaf {output.chunked_gaf_uniq} --output {output.annotated_gaf}
             """
 
     rule vg_index_dist:
@@ -490,7 +507,7 @@ else:
         threads: 16
         shell:
             """
-            vg index {input.subgraph_pg_vg} --threads {threads} --dist-name {output.subgraph_pg_dist}
+            {VG_BIN} index {input.subgraph_pg_vg} --threads {threads} --dist-name {output.subgraph_pg_dist}
             """
 
     rule generate_anchors_dictionary:
@@ -596,13 +613,14 @@ rule run_shasta_assembly:
 		shasta_conf=config["SHASTA"]["conf"],
 		chunked_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/shasta/{sample_id}.subregion.fasta",
 		anchors="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/anchors/subgraph.anchors.json.extended.jsonl"
-	threads: 64
+	threads: 16
 	benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/run_shasta_assembly.benchmark.txt"
 	log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/run_shasta_assembly.log"
 	priority: -1
 	resources:
 		mem_mb=50000,
 		disk_mb=100000,
+        cores=16,
 		slurm_partition="medium"
 	shell:
 		"""
@@ -613,9 +631,11 @@ rule run_shasta_assembly:
 		rm -rf results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/shasta/ShastaRun
 		
 		{input.shasta} --input {input.chunked_fasta} --assemblyDirectory results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/shasta/ShastaRun \
-			--config {input.shasta_conf} --memoryMode filesystem --memoryBacking disk --threads {threads} --anchors results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/shasta/anchors.json > {log} 2>&1
-
+			--config {input.shasta_conf} --threads {threads} --anchors results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/shasta/anchors.json > {log} 2>&1
 		"""
+
+# {input.shasta} --input {input.chunked_fasta} --assemblyDirectory results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/shasta/ShastaRun \
+# 	--config {input.shasta_conf} --memoryMode filesystem --memoryBacking disk --threads {threads} --anchors results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/shasta/anchors.json > {log} 2>&1
 
 # rule align_assembly_to_reference:
 # 	output:
@@ -743,17 +763,42 @@ rule align_assembly_to_chunked_reference:
 	container: "docker://mkolmogo/card_minimap2:2.23"
 	threads: 8
 	resources:
-		mem_mb=lambda wildcards, input, attempt: get_mem_mb(input, buffer_factor=1.2, min_mb=400),
-		runtime=10*60,
-		slurm_partition=choose_partition(10)
+		mem_mb=1000,
+		cores=8,
+		slurm_partition="short"
 	shell:
 		"""
 		minimap2 -t {threads} -I 20G -cx {params.asm_preset} -K 1M --eqx --cs {input.hg002_reference_chunked} {input.subregion_shasta_assembly} > {output.paf}
 		{input.analyzePaf_bin} \
 			--input {output.paf} \
 			--output results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/assembly_alignment/{wildcards.sample_id}_{wildcards.region_id}_ZOOMED_shasta_to_hg002_minimap_{wildcards.asm_preset} \
-			--pixelsPerMb 100 --minAlignmentQuality 1 --minAlignmentLength 0 > {log} 2>&1
+			--pixelsPerMb 100 --minAlignmentQuality 1 --minAlignmentLength 1 > {log} 2>&1
 		"""
+
+
+rule align_assembly_to_chunked_reference_get_bam_bai:
+    output:
+        bam="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.bam",
+        bai="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.bam.bai"
+    input:
+        hg002_reference=config["HG002v1_1_ref"],
+        subregion_shasta_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/shasta/ShastaRun/Assembly.fasta"
+    params:
+        asm_preset=config["MINIMAP"]["asmPreset"]
+    threads: 8
+    resources:
+        mem_mb=1000,
+        cores=8,
+        slurm_partition="short"
+    log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/align_assembly_to_chunked_reference_get_bam_bai_{asm_preset}.log"
+    benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/align_assembly_to_chunked_reference_get_bam_bai_{asm_preset}.benchmark.txt"
+    shell:
+        """        
+        minimap2 -t {threads} -I 20G -ax {params.asm_preset} -K 1M --eqx --cs {input.hg002_reference} {input.subregion_shasta_assembly} | \\
+            samtools view -bS - | \\
+            samtools sort -@ {threads} -o {output.bam} && \\
+            samtools index {output.bam} {output.bai}
+        """
 
 if config.get("RUN_REGIONAL_MODE"):
     rule run_displayPafAlignments:
@@ -779,6 +824,98 @@ if config.get("RUN_REGIONAL_MODE"):
                 --output results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/assembly_alignment/{wildcards.sample_id}_{wildcards.region_id}_ZOOMED_shasta_to_hg002_minimap_{wildcards.asm_preset}_displayPaf \
                 --minAlignmentQuality 1 --minAlignmentLength 0 > {log} 2>&1		
             """
+
+
+if config.get("GENERATE_PSEUDOHAPLOTYPES"):
+    rule generate_pga_regional_pseudo_haplotypes:
+        output:
+            pseudo_hap1_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/pseudohaps/{sample_id}_{region_id}_pga_regional.pseudo_hap1.fasta",
+            pseudo_hap2_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/pseudohaps/{sample_id}_{region_id}_pga_regional.pseudo_hap2.fasta"
+        input:
+            pga_assembly_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/shasta/ShastaRun/Assembly.fasta"
+        params:
+            script="/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/assembler/pseudohaps_regional.py",
+            output_prefix="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/pseudohaps/{sample_id}_{region_id}_pga_regional.pseudo",
+        shell:
+            """
+            asm_dir=$(dirname {input.pga_assembly_fasta})
+            gfa="$asm_dir"/Assembly.gfa
+            python3 {params.script} -o {params.output_prefix} $gfa
+            """
+
+    rule run_accuracy_evaluations_for_pga_regional_assembly:
+        output:
+            switch_errors="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/pseudohaps/{sample_id}_{region_id}_pga_regional_assembly_{asm_preset}_switch_errors.txt",
+            alignment_plot="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/pseudohaps/{sample_id}_{region_id}_pga_regional_alignment_{asm_preset}_alignment_plots.png"
+        input:
+            switch_script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/scripts/compute_switch_errors.py",
+            alignment_plot_script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/scripts/plot_dipgenie_alignment.py",
+            paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.paf"
+        params:
+            asm_preset=config["MINIMAP"]["asmPreset"]
+        shell:
+            """
+            echo "Calculate switch errors..."
+            python3 {input.switch_script} {input.paf} > {output.switch_errors}
+
+            echo "Generate alignment plot..."
+            python3 {input.alignment_plot_script} {input.paf} {output.alignment_plot}
+            """
+
+    if config.get("RUN_DIPCALL"):
+        rule run_dipcall_on_pga_regional_assembly:
+            output:
+                dipcall_vcf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/small_variants/dipcall/pga_regional/pga.dip.vcf.gz"
+            input:
+                reference_path=get_reference_path(),
+                dipcall_kit_path="/private/groups/migalab/shnegi/apps/dipcall.kit",
+                pseudo_hap1_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/pseudohaps/{sample_id}_{region_id}_pga_regional.pseudo_hap1.fasta",
+                pseudo_hap2_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/pseudohaps/{sample_id}_{region_id}_pga_regional.pseudo_hap2.fasta"
+            params:
+                reference=get_reference_name(),
+                out_prefix="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/small_variants/dipcall/pga_regional/pga"
+            shell:
+                """
+                if [[ {params.reference} == "CHM13" ]]; then
+                    {input.dipcall_kit_path}/run-dipcall {params.out_prefix} {input.reference_path} {input.pseudo_hap1_fasta} {input.pseudo_hap2_fasta} > {params.out_prefix}.mak
+                    make -j{threads} -f {params.out_prefix}.mak
+                elif [[ {params.reference} == "GRCh38" ]]; then
+                    {input.dipcall_kit_path}/run-dipcall -x {input.dipcall_kit_path}/hs38.PAR.bed {params.out_prefix} {input.reference_path} {input.pseudo_hap1_fasta} {input.pseudo_hap2_fasta} > {params.out_prefix}.mak
+                    make -j{threads} -f {params.out_prefix}.mak
+                else
+                    echo "Reference genome not supported currently"
+                    exit 1
+                fi
+
+                echo "Filtering dipcall VCF to < 50bp"
+                bcftools norm -m -any -Ou {output.dipcall_vcf} | bcftools view -i 'TYPE="snp" || (TYPE="indel" && abs(strlen(REF)-strlen(ALT))<50)' -Oz -o {output.dipcall_vcf}.lt50.vcf.gz
+                bcftools index -t {output.dipcall_vcf}.lt50.vcf.gz
+
+                """
+
+    if config.get("RUN_HAPDIFF"):
+        rule run_hapdiff_with_pga_regional_assembly:
+            output:
+                hapdiff_unphased_vcf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/structural_variants/hapdiff/pga_regional/hapdiff_unphased.vcf.gz"
+            input:
+                reference_path=get_reference_path(),
+                pseudo_hap1_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/pseudohaps/{sample_id}_{region_id}_pga_regional.pseudo_hap1.fasta",
+                pseudo_hap2_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/pseudohaps/{sample_id}_{region_id}_pga_regional.pseudo_hap2.fasta"
+            params:
+                hapdiff_output_dir="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/structural_variants/hapdiff/pga_regional"
+            threads: 8
+            container: "docker://mkolmogo/hapdiff:0.9"
+            log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/structural_variants/hapdiff/pga_regional/hapdiff_unphased.log"
+            benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/structural_variants/hapdiff/pga_regional/hapdiff_unphased.benchmark.txt"
+            resources:
+                mem_mb=10000,
+                cores=8,
+                slurm_partition="medium"
+            shell:
+                """
+                hapdiff.py --reference {input.reference_path} --pat {input.pseudo_hap1_fasta} --mat {input.pseudo_hap2_fasta} --out-dir {params.hapdiff_output_dir} -t {threads} > {log} 2>&1
+                """
+
 
 #-------Using shasta alignment coordinates to hg002, chunk hg002 reference for hifiasm-------#
 rule chunk_hg002_reference_for_hifiasm_using_shasta_alignment_coordinates:

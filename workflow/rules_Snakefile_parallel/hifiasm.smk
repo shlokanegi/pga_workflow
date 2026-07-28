@@ -5,7 +5,7 @@ rule run_hifiasm:
         hp2_gfa="results_hs/hs-{k}/{sample_id}/hifiasm/{sample_id}.bp.hap2.p_ctg.gfa",
         ec_fq="results_hs/hs-{k}/{sample_id}/hifiasm/{sample_id}.ec.fq"
     input:
-        ont_r10_sequence="/private/groups/migalab/kkyriaki/experiments/data/GIAB_2025/HG002/{sample_id}/{sample_id}.fastq"
+        ont_r10_sequence=get_ont_r10_fastq
     benchmark: "benchmarks/{sample_id}/hs-{k}/run_hifiasm.benchmark.txt"
     log: "logs/{sample_id}/hs-{k}/run_hifiasm.log"
     threads: 64
@@ -238,6 +238,78 @@ rule align_r_utg_hifiasm_assembly_to_reference_stats_with_analysePaf:
             --pixelsPerMb 10 --minAlignmentQuality 1 --minAlignmentLength 0
         """
 
+################################################################################
+# Clip censats from hifiasm assembly PAF
+################################################################################
+rule clip_censats_from_r_utg_hifiasm_assembly_paf:
+    output:
+        censat_clipped_paf="results_hs/hs-{k}/{sample_id}/hifiasm_alignment/{sample_id}.bp.r_utg.fasta.paf_censat_clipped.paf"
+    input:
+        script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/clip_censats_from_paf.py",
+        paf="results_hs/hs-{k}/{sample_id}/hifiasm_alignment/{sample_id}.bp.r_utg.fasta.paf",
+        censat_bed=config["HG002v1_1_censat_bed"]
+    params:
+        skip_chroms=f"--skip-chrs {','.join(SKIP_CHROMOSOMES)}" if SKIP_CHROMOSOMES else ""
+    benchmark: "benchmarks/{sample_id}/hs-{k}/clip_censats_from_r_utg_hifiasm_assembly_paf.benchmark.txt"
+    log: "logs/{sample_id}/hs-{k}/clip_censats_from_r_utg_hifiasm_assembly_paf.log"
+    resources:
+        mem_mb=1000,
+        cores=1,
+        slurm_partition="short"
+    shell:
+        """
+        python {input.script} {input.paf} {input.censat_bed} -o {output.censat_clipped_paf} {params.skip_chroms} > {log} 2>&1
+        """
+
+rule align_censat_clipped_r_utg_hifiasm_assembly_to_reference_stats_with_analysePaf:
+    output:
+        censat_clipped_paf_analysepaf_stats="results_hs/hs-{k}/{sample_id}/hifiasm_alignment/{sample_id}.bp.r_utg.fasta.paf_censat_clipped.paf_analysepaf_stats.tsv"
+    input:
+        censat_clipped_paf="results_hs/hs-{k}/{sample_id}/hifiasm_alignment/{sample_id}.bp.r_utg.fasta.paf_censat_clipped.paf"
+    benchmark: "benchmarks/{sample_id}/hs-{k}/align_censat_clipped_r_utg_hifiasm_assembly_to_reference_stats_with_analysePaf.benchmark.txt"
+    log: "logs/{sample_id}/hs-{k}/align_censat_clipped_r_utg_hifiasm_assembly_to_reference_stats_with_analysePaf.log"
+    resources:
+        mem_mb=10000,
+        cores=1,
+        slurm_partition="short"
+    shell:
+        """
+        # analysePaf
+        /private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/analysePaf/build/analyzePaf \
+            --input {input.censat_clipped_paf} \
+            --output {input.censat_clipped_paf}_analysepaf \
+            --pixelsPerMb 10 --minAlignmentQuality 1 --minAlignmentLength 0
+        """
+
+################################################################################
+# SV calls from the censat-clipped r_utg hifiasm assembly PAF (mirrors the PGA
+# rule `get_svs_from_pga_assembly_paf_against_hg002` in stitching_assemblies.smk).
+# Gated on RUN_SV_DEBUGGING for parity with the PGA side.
+################################################################################
+if config.get("RUN_SV_DEBUGGING"):
+    rule get_svs_from_r_utg_hifiasm_assembly_paf_against_hg002:
+        output:
+            svs_tsv="results_hs/hs-{k}/{sample_id}/hifiasm_alignment/{sample_id}.bp.r_utg.fasta.paf_censat_clipped.svs.all.tsv"
+        input:
+            script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/call_svs_from_paf.py",
+            censat_clipped_paf="results_hs/hs-{k}/{sample_id}/hifiasm_alignment/{sample_id}.bp.r_utg.fasta.paf_censat_clipped.paf"
+        benchmark: "benchmarks/{sample_id}/hs-{k}/get_svs_from_r_utg_hifiasm_assembly_paf_against_hg002.benchmark.txt"
+        log: "logs/{sample_id}/hs-{k}/get_svs_from_r_utg_hifiasm_assembly_paf_against_hg002.log"
+        resources:
+            mem_mb=1000,
+            cores=1,
+            slurm_partition="short"
+        shell:
+            """
+            outdir=$(dirname {output.svs_tsv})
+            prefix="$outdir/$(basename {input.censat_clipped_paf} .paf)"
+
+            python {input.script} {input.censat_clipped_paf} -o "$prefix" --min-size 1 --ref-name hg002v1.1
+            """
+
+################################################################################
+# Get coverage stats for r_utg hifiasm assembly
+################################################################################
 rule get_r_utg_hifiasm_assembly_coverage_stats:
     output:
         assembly_stats="results_hs/hs-{k}/{sample_id}/hifiasm_alignment/{sample_id}.bp.r_utg_assembly_stats.tsv",
@@ -287,29 +359,9 @@ rule get_r_utg_hifiasm_assembly_coverage_stats:
             2>> {log}
         """
 
-
-rule align_r_utg_hifiasm_assembly_to_reference_stats_with_pafAnalyzer:
-    output:
-        r_utg_paf_pafAnalyzer_csv="results_hs/hs-{k}/{sample_id}/hifiasm_alignment/{sample_id}.bp.r_utg.fasta.paf_pafAnalyzer.csv"
-    input:
-        pafAnalyzer_bin="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/pafAnalyzer/build/pafAnalyzer",
-        hg002_reference=config["HG002v1_1_ref"],
-        r_utg_fasta_paf="results_hs/hs-{k}/{sample_id}/hifiasm_alignment/{sample_id}.bp.r_utg.fasta.paf",
-    benchmark: "benchmarks/{sample_id}/hs-{k}/align_r_utg_hifiasm_assembly_to_reference_stats_with_pafAnalyzer.benchmark.txt"
-    log: "logs/{sample_id}/hs-{k}/align_r_utg_hifiasm_assembly_to_reference_stats_with_pafAnalyzer.log"
-    resources:
-        mem_mb=10000,
-        cores=1,
-        slurm_partition="short"
-    shell:
-        """
-        # analysePaf
-        {input.pafAnalyzer_bin} \
-            -i {input.r_utg_fasta_paf} \
-            -o {input.r_utg_fasta_paf}_pafAnalyzer \
-            --pixelsPerMb 10 > {log} 2>&1
-        """
-
+###################################################
+########## Hifiasm with HiC mode #################
+###################################################
 rule run_hifiasm_with_hic_reads:
     # it took >16hrs to run on 256 cores
     output:
@@ -318,9 +370,11 @@ rule run_hifiasm_with_hic_reads:
     input:
         hc1_fq=config["HIC_DATA"]["R1"],
         hc2_fq=config["HIC_DATA"]["R2"],
-        ont_r10_sequence="/private/groups/migalab/kkyriaki/experiments/data/GIAB_2025/HG002/{sample_id}/{sample_id}.fastq"
+        ont_r10_sequence=get_ont_r10_fastq
     params:
-        hic_asm_name="{sample_id}.hic_assembly.asm.hic"
+        # hifiasm auto-appends ".hic.hap{1,2}.p_ctg.gfa" to this prefix — do
+        # NOT include ".hic" here or output filenames get doubled (".hic.hic.").
+        hic_asm_name="results_hs/hs-{k}/{sample_id}/hifiasm_HiC/{sample_id}.hic_assembly.asm"
     benchmark: "benchmarks/{sample_id}/hs-{k}/run_hifiasm_with_hic_reads.benchmark.txt"
     log: "logs/{sample_id}/hs-{k}/run_hifiasm_with_hic_reads.log"
     threads: 256
@@ -409,6 +463,50 @@ rule align_hifiasm_with_hic_reads_assembly_to_reference_stats_with_analysePaf:
             --pixelsPerMb 10 --minAlignmentQuality 1 --minAlignmentLength 0
         """
 
+
+################################################################################
+# Clip censats from hifiasm with HiC reads assembly PAF
+################################################################################
+rule clip_censats_from_hifiasm_with_hic_reads_assembly_paf:
+    output:
+        censat_clipped_paf="results_hs/hs-{k}/{sample_id}/hifiasm_HiC_alignment/{sample_id}_hifiasm_to_hg002_minimap_asm10.paf_censat_clipped.paf"
+    input:
+        script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/clip_censats_from_paf.py",
+        paf="results_hs/hs-{k}/{sample_id}/hifiasm_HiC_alignment/{sample_id}_hifiasm_to_hg002_minimap_asm10.paf",
+        censat_bed=config["HG002v1_1_censat_bed"],
+    params:
+        skip_chroms=f"--skip-chrs {','.join(SKIP_CHROMOSOMES)}" if SKIP_CHROMOSOMES else ""
+    benchmark: "benchmarks/{sample_id}/hs-{k}/clip_censats_from_hifiasm_with_hic_reads_assembly_paf.benchmark.txt"
+    log: "logs/{sample_id}/hs-{k}/clip_censats_from_hifiasm_with_hic_reads_assembly_paf.log"
+    resources:
+        mem_mb=1000,
+        cores=1,
+        slurm_partition="short"
+    shell:
+        """
+        python {input.script} {input.paf} {input.censat_bed} -o {output.censat_clipped_paf} {params.skip_chroms} > {log} 2>&1
+        """
+
+rule align_censat_clipped_hifiasm_with_hic_reads_assembly_to_reference_stats_with_analysePaf:
+    output:
+        censat_clipped_paf_analysepaf_stats="results_hs/hs-{k}/{sample_id}/hifiasm_HiC_alignment/{sample_id}_hifiasm_to_hg002_minimap_asm10.paf_censat_clipped.paf_analysepaf_stats.tsv"
+    input:
+        censat_clipped_paf="results_hs/hs-{k}/{sample_id}/hifiasm_HiC_alignment/{sample_id}_hifiasm_to_hg002_minimap_asm10.paf_censat_clipped.paf"
+    benchmark: "benchmarks/{sample_id}/hs-{k}/align_censat_clipped_hifiasm_with_hic_reads_assembly_to_reference_stats_with_analysePaf.benchmark.txt"
+    log: "logs/{sample_id}/hs-{k}/align_censat_clipped_hifiasm_with_hic_reads_assembly_to_reference_stats_with_analysePaf.log"
+    resources:
+        mem_mb=10000,
+        cores=1,
+        slurm_partition="short"
+    shell:
+        """
+        # analysePaf
+        /private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/analysePaf/build/analyzePaf \
+            --input {input.censat_clipped_paf} \
+            --output {input.censat_clipped_paf}_analysepaf \
+            --pixelsPerMb 10 --minAlignmentQuality 1 --minAlignmentLength 0
+        """
+
 rule align_hifiasm_with_hic_reads_assembly_to_reference_get_bam_bai:
     output:
         bam="results_hs/hs-{k}/{sample_id}/hifiasm_HiC_alignment/{sample_id}_hifiasm_to_hg002_minimap_asm10.bam",
@@ -430,6 +528,11 @@ rule align_hifiasm_with_hic_reads_assembly_to_reference_get_bam_bai:
         samtools index {output.bam}
         """
 
+
+
+################################################################################
+# Get coverage stats for hifiasm with HiC reads assembly
+################################################################################
 rule get_hifiasm_with_hic_reads_assembly_coverage_stats:
     output:
         assembly_stats="results_hs/hs-{k}/{sample_id}/hifiasm_HiC_alignment/{sample_id}_hifiasm_to_hg002_minimap_asm10_assembly_stats.tsv",
@@ -518,7 +621,10 @@ if config.get("RUN_HAPDIFF") and config.get("RUN_HIFIASM"):
         params:
             reference=get_reference_name(),
             censat_bed=f"--censat-bed {config[get_reference_name()]['CENSAT_BED']}" if get_reference_name() == "CHM13" else "",
+            censat_flank=f"--censat-flank {int(config.get('CENSAT_FLANK', 0))}" if int(config.get('CENSAT_FLANK', 0)) > 0 else "",
             skip_chrs=f"--skip-chrs {','.join(SKIP_CHROMOSOMES)}" if len(SKIP_CHROMOSOMES) > 0 else "",
+            min_sv_len="--min-sv-len 0",
+            disable_genotype_filter="--disable-genotype-filter",
             out_prefix="results_hs/hs-{k}/{sample_id}/hifiasm_SVs/hapdiff_{reference}{trf_wc}/hapdiff_hifiasm"
         log: "logs/{sample_id}/hs-{k}/get_hapdiff_vcf_stats_with_hifiasm_assembly_{reference}{trf_wc}.log"
         benchmark: "benchmarks/{sample_id}/hs-{k}/get_hapdiff_vcf_stats_with_hifiasm_assembly_{reference}{trf_wc}.benchmark.txt"
@@ -532,7 +638,7 @@ if config.get("RUN_HAPDIFF") and config.get("RUN_HIFIASM"):
             hapdiff_unphased_vcf="$hapdiff_out_dir/hapdiff_unphased.vcf.gz"
 
             echo "Running SV VCF stats script..."
-            {input.sv_vcf_stats_script} "$hapdiff_unphased_vcf" --out-prefix {params.out_prefix} {params.censat_bed} {params.skip_chrs} > {log} 2>&1
+            {input.sv_vcf_stats_script} "$hapdiff_unphased_vcf" --out-prefix {params.out_prefix} {params.censat_bed} {params.censat_flank} {params.skip_chrs} {params.min_sv_len} {params.disable_genotype_filter} > {log} 2>&1
 
             echo "BGZipping and indexing filtered hapdiff VCF..."
             bgzip -c {output.filtered_hifiasm_vcf} > {output.filtered_hifiasm_vcf}.gz
@@ -655,7 +761,10 @@ if config.get("RUN_HAPDIFF") and config.get("RUN_HIFIASM_WITH_HIC_READS"):
         params:
             reference=get_reference_name(),
             censat_bed=f"--censat-bed {config[get_reference_name()]['CENSAT_BED']}" if get_reference_name() == "CHM13" else "",
+            censat_flank=f"--censat-flank {int(config.get('CENSAT_FLANK', 0))}" if int(config.get('CENSAT_FLANK', 0)) > 0 else "",
             skip_chrs=f"--skip-chrs {','.join(SKIP_CHROMOSOMES)}" if len(SKIP_CHROMOSOMES) > 0 else "",
+            min_sv_len="--min-sv-len 0",
+            disable_genotype_filter="--disable-genotype-filter",
             out_prefix="results_hs/hs-{k}/{sample_id}/hifiasm_HiC_SVs/hapdiff_{reference}{trf_wc}/hapdiff_hifiasm_hic"
         log: "logs/{sample_id}/hs-{k}/get_hapdiff_vcf_stats_with_hifiasm_assembly_with_hic_reads_{reference}{trf_wc}.log"
         benchmark: "benchmarks/{sample_id}/hs-{k}/get_hapdiff_vcf_stats_with_hifiasm_assembly_with_hic_reads_{reference}{trf_wc}.benchmark.txt"
@@ -669,7 +778,7 @@ if config.get("RUN_HAPDIFF") and config.get("RUN_HIFIASM_WITH_HIC_READS"):
             hapdiff_unphased_vcf="$hapdiff_out_dir/hapdiff_unphased.vcf.gz"
 
             echo "Running SV VCF stats script..."
-            {input.sv_vcf_stats_script} "$hapdiff_unphased_vcf" --out-prefix {params.out_prefix} {params.censat_bed} {params.skip_chrs} > {log} 2>&1
+            {input.sv_vcf_stats_script} "$hapdiff_unphased_vcf" --out-prefix {params.out_prefix} {params.censat_bed} {params.censat_flank} {params.skip_chrs} {params.min_sv_len} {params.disable_genotype_filter} > {log} 2>&1
 
             echo "BGZipping and indexing filtered hapdiff VCF..."
             bgzip -c {output.filtered_hifiasm_hic_vcf} > {output.filtered_hifiasm_hic_vcf}.gz

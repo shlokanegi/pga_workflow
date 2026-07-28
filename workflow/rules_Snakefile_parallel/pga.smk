@@ -1,6 +1,5 @@
 # --------- PGA workflow with raw reads --------- #
-
-# At the top of pga.smk
+import os
 import pandas as pd
 
 wildcard_constraints:
@@ -8,65 +7,95 @@ wildcard_constraints:
     chromosome=r"chr[0-9XYM]+",
     p_k_c=r"p[0-9.]+_k[0-9]+_c[0-9]+"
 
-def get_chain_bounds_for_chunk(wildcards):
-    chunk_id = int(wildcards.chunk_id)
-    start_node = chunk_df.loc[chunk_id, 'start_node']
-    end_node = chunk_df.loc[chunk_id, 'end_node']
-    start_orient = chunk_df.loc[chunk_id, 'start_orientation']
-    end_orient = chunk_df.loc[chunk_id, 'end_orientation']
-    return f"{start_node}{start_orient}:{end_node}{end_orient}"
 
-def get_suffix_for_shastarun(shasta_conf):
-    with open(shasta_conf, 'r') as f:
-        for line in f:
-            if line.startswith('probability = '):
-                p = line.split('=')[1].strip()
-            elif line.startswith('k = '):
-                k = line.split('=')[1].strip()
-            elif line.startswith('mode3.minAnchorCoverage ='):
-                c = line.split('=')[1].strip()
-    return f"p{p}_k{k}_c{c}"
+# Chunk-point metadata is per-sample and produced by the checkpoint rule
+# `run_chunk_point_finding` (pga_chunking.smk). Module-load access to a
+# global `chunk_df` / `CHUNKS` is no longer correct for multi-sample runs.
+# Use the per-sample helpers from helpers.smk inside input/params/aggregator
+# functions:
+#   - chunks_for(sample_id, k, ds)
+#   - get_chunk_df_for_sample(sample_id, k, ds)
+#   - chunks_per_chromosome_for(sample_id, k, ds)
+#   - chunk_pairs_per_chromosome_for(sample_id, k, ds)
 
-# Load chunk definitions from the TSV
-chunk_df = pd.read_csv(config["CHUNK_POINT_FINDING"]["tsv"], sep='\t')
-# CHUNKS = list(map(str, chunk_df.index)) # A list of chunk IDs, e.g., ['0', '1', '2', ...]
-# Filter out chunks on skipped chromosomes (chrX, chrY)
-chunk_df_chromosomes = chunk_df['path_name'].str.split('#').str[2]
-CHUNKS = list(map(str, chunk_df.index[~chunk_df_chromosomes.isin(SKIP_CHROMOSOMES)]))
+CHROMOSOMES = [f"chr{i}" for i in range(1, 23)] + ["chrX", "chrY"]
+SKIP_CHROMOSOMES = config.get("SKIP_CHROMOSOMES") or []
+CHROMOSOMES_TO_STITCH = [c for c in CHROMOSOMES if c not in SKIP_CHROMOSOMES]
+
+
+def _chunks_after_checkpoint(wildcards):
+    """Run the chunking checkpoint for this sample and return its chunk list.
+
+    Input/aggregator functions in this module use this to get a per-sample
+    chunk list lazily (after the chunking TSV has been produced)."""
+    checkpoints.run_chunk_point_finding.get(
+        sample_id=wildcards.sample_id, k=wildcards.k, ds=wildcards.ds
+    )
+    return chunks_for(wildcards.sample_id, wildcards.k, wildcards.ds)
+
+
+def aggregate_chunk_anchors(wildcards):
+    """Per-sample expansion of every chunk's subgraph anchors extended JSONL."""
+    chunks = _chunks_after_checkpoint(wildcards)
+    return expand(
+        "results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/anchors/subgraph.anchors.json.extended.jsonl",
+        k=wildcards.k, ds=wildcards.ds,
+        sample_id=wildcards.sample_id, region_id=wildcards.region_id,
+        chunk_id=chunks,
+    )
+
+
+def aggregate_chunk_queries(wildcards):
+    """Per-sample expansion of every chunk's done-query flag file."""
+    chunks = _chunks_after_checkpoint(wildcards)
+    return expand(
+        "results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/query/done-query.txt",
+        k=wildcards.k, ds=wildcards.ds,
+        sample_id=wildcards.sample_id, region_id=wildcards.region_id,
+        chunk_id=chunks,
+    )
+
 
 P_K_C = get_suffix_for_shastarun(shasta_conf=config["SHASTA"]["conf"])
-CHROMOSOMES = [f"chr{i}" for i in range(1, 23)] + ["chrX", "chrY"]
-AUTOSOMES = [f"chr{i}" for i in range(1, 23)]
-SKIP_CHROMOSOMES = ["chrX","chrY"]
-CHROMOSOMES_TO_STITCH = [c for c in CHROMOSOMES if c not in SKIP_CHROMOSOMES]
-# CHROMOSOMES = [f"chr{i}" for i in range(1, 23)] + ["chrX", "chrY", "chrM"]
-# CHROMOSOMES = ["chr3", "chr18", "chr20"]
-# CHROMOSOMES = ["chr1"]
+S2_A_C = get_suffix_for_shasta2run(shasta2_conf=config["SHASTA2"]["conf"], anchors_conf=config["VG_ANCHORS"]["conf"])
 
-# rule convert_fq_to_fasta:
-#     output:
-#         fasta="results/reads/{sample_id}.fasta"
-#     input:
-#         ont_r10_sequence="/private/groups/migalab/kkyriaki/experiments/data/GIAB_2025/HG002/{sample_id}/{sample_id}.fastq"
-#     benchmark:
-#         "benchmarks/{sample_id}/convert_fq_to_fasta.benchmark.txt"
-#     log:
-#         "logs/{sample_id}/convert_fq_to_fasta.log"
-#     shell:
-#         """
-#         # Convert FASTQ to FASTA
-#         cat {input.ont_r10_sequence} | awk '{{if(NR%4==1) {{printf(">%s\\n",substr($0,2));}} else if(NR%4==2) print;}}' > {output.fasta}
-#         """
+# analyzePaf binary used by shasta2-only alignment rules. This is a newer in-tree build
+# that also emits a per-run <prefix>_stats.tsv (4-column Metric/Statistic/Value/Q_value)
+# so we don't have to scrape the HTML to get Q values. config["ANALYSEPAF"]["bin"] (the
+# older external binary) is still used by every non-shasta2 alignment rule.
+SHASTA2_ANALYZEPAF_BIN = "workflow/scripts/qc_scripts/analysePaf/build/analyzePaf"
+
+# vg binary used by the giraffe alignment rule below. Override in the config with:
+#   VG:
+#     bin: "/private/groups/migalab/shnegi/vg_anchors_project/vg_recomb"
+# If unset, falls back to `vg` on PATH (current behaviour).
+VG_BIN = config.get("VG", {}).get("bin", "vg")
+# SHASTA2_ANALYZEPAF_BIN = "/private/groups/migalab/shnegi/vg_anchors_project/analyzePaf_paolo"
+SHASTA2_CONTAINER = config["SHASTA2"].get("container", "docker://quay.io/shnegi/test-shasta2:latest")
+
+
+rule convert_fq_to_fasta:
+    output:
+        fasta="results/reads/{sample_id}.fasta"
+    input:
+        ont_r10_sequence=get_ont_r10_fastq
+    benchmark:
+        "benchmarks/{sample_id}/convert_fq_to_fasta.benchmark.txt"
+    log:
+        "logs/{sample_id}/convert_fq_to_fasta.log"
+    shell:
+        """
+        # Convert FASTQ to FASTA
+        cat {input.ont_r10_sequence} | awk '{{if(NR%4==1) {{printf(">%s\\n",substr($0,2));}} else if(NR%4==2) print;}}' > {output.fasta}
+        """
 
 rule index_fasta_reads:
     output:
         fai="results/reads/{sample_id}.fasta.fai"
     input:
         fasta="results/reads/{sample_id}.fasta"
-    benchmark:
-        "benchmarks/{sample_id}/index_fasta_reads.benchmark.txt"
-    log:
-        "logs/{sample_id}/index_fasta_reads.log"
+    benchmark: "benchmarks/{sample_id}/index_fasta_reads.benchmark.txt"
+    log: "logs/{sample_id}/index_fasta_reads.log"
     shell:
         """
         # Use a temporary directory on the compute node for faster I/O
@@ -132,7 +161,7 @@ rule haplotype_sample_graph:
         slurm_partition=choose_partition(40)
     shell:
         """
-        vg haplotypes -v 2 -t {threads} --include-reference {params.diploid_sampling} --num-haplotypes {params.k} \
+        {VG_HAPLOTYPES_BIN} haplotypes -v 2 -t {threads} --include-reference {params.diploid_sampling} --num-haplotypes {params.k} \
             -i {input.graph_hapl} -k {input.kff} -g {output.sampled_gbz} {input.graph_gbz} > {log} 2>&1
         """
 
@@ -150,7 +179,7 @@ rule vg_convert_graph:
 		slurm_partition=choose_partition(80)
 	shell:
 		"""
-		vg convert -t {threads} {input.sampled_gbz} -p > {output.sampled_pg_vg}
+		{VG_BIN} convert -t {threads} {input.sampled_gbz} -p > {output.sampled_pg_vg}
 		"""
 
 rule compute_snarls:
@@ -161,7 +190,7 @@ rule compute_snarls:
 	threads: 32
 	shell:
 		"""
-		vg snarls -t {threads} -T {input.sampled_gbz} > {output.snarls}
+		{VG_BIN} snarls -t {threads} -T {input.sampled_gbz} > {output.snarls}
 		"""
 
 rule generate_sampled_graph_indexes:
@@ -171,6 +200,8 @@ rule generate_sampled_graph_indexes:
 		zipcodes="results_hs/graph/{sample_id}/{sample_id}-{k}{ds}-sampled.longread.zipcodes"
 	input:
 		sampled_gbz="results_hs/graph/{sample_id}/{sample_id}-{k}{ds}-sampled.gbz"
+	params:
+		vg_bin=VG_BIN
 	benchmark:
 		"benchmarks/{sample_id}/hs-{k}{ds}/generate_sampled_graph_indexes.benchmark.txt"
 	log:
@@ -182,7 +213,7 @@ rule generate_sampled_graph_indexes:
 		slurm_partition=choose_partition(90)
 	shell:
 		"""
-		vg autoindex -G {input.sampled_gbz} -t {threads} -p results_hs/graph/{wildcards.sample_id}/{wildcards.sample_id}-{wildcards.k}{wildcards.ds}-sampled -w lr-giraffe > {log} 2>&1
+		{params.vg_bin} autoindex -G {input.sampled_gbz} -t {threads} -p results_hs/graph/{wildcards.sample_id}/{wildcards.sample_id}-{wildcards.k}{wildcards.ds}-sampled -w lr-giraffe > {log} 2>&1
 		"""
 
 rule align_reads_with_vg_giraffe:
@@ -194,20 +225,47 @@ rule align_reads_with_vg_giraffe:
         distance_index="results_hs/graph/{sample_id}/{sample_id}-{k}{ds}-sampled.dist",
         minimizer_index="results_hs/graph/{sample_id}/{sample_id}-{k}{ds}-sampled.longread.withzip.min",
         zipcodes="results_hs/graph/{sample_id}/{sample_id}-{k}{ds}-sampled.longread.zipcodes",
-        ont_r10_sequence="/private/groups/migalab/kkyriaki/experiments/data/GIAB_2025/HG002/{sample_id}/{sample_id}.fastq"
+        ont_r10_sequence=get_ont_r10_fastq
+    params:
+        vg_bin=VG_BIN
     benchmark:
         "benchmarks/{sample_id}/hs-{k}{ds}/align_reads_with_vg_giraffe.benchmark.txt"
     log:
         "logs/{sample_id}/hs-{k}{ds}/align_reads_with_vg_giraffe.log"
-    threads: 32
+    threads: 128
     resources:
         mem_mb=150000,
         runtime=759*60,
         slurm_partition=choose_partition(759)
     shell:
         """
-        vg giraffe -t {threads} --parameter-preset r10 -f {input.ont_r10_sequence} -Z {input.sampled_gbz} -d {input.distance_index} -m {input.minimizer_index} -z {input.zipcodes} --output-format gaf 2> {log} | {input.script} | zstd > {output.alignment}
+        {params.vg_bin} giraffe -t {threads} --parameter-preset r10 -f {input.ont_r10_sequence} -Z {input.sampled_gbz} -d {input.distance_index} -m {input.minimizer_index} -z {input.zipcodes} --output-format gaf 2> {log} | {input.script} | zstd > {output.alignment}
         """
+
+rule surject_unfiltered_gam_to_chm13:
+    output:
+        surjected_chm13_bam="results_hs/alignment/hs-{k}{ds}/{sample_id}/{sample_id}.surjected_to_chm13.sorted.bam"
+    input:
+        alignment="results_hs/alignment/hs-{k}{ds}/{sample_id}/{sample_id}.gaf.zst",
+        chm13_reference=config["chm13_ref"],
+        sampled_gbz="results_hs/graph/{sample_id}/{sample_id}-{k}{ds}-sampled.gbz"
+    log: "logs/{sample_id}/hs-{k}{ds}/surject_unfiltered_gam_to_chm13.log"
+    benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/surject_unfiltered_gam_to_chm13.benchmark.txt"
+    threads: 64
+    resources:
+        mem_mb=100000,
+        cores=64,
+        slurm_partition="long",
+        tmpdir=config["TMPDIR"]
+    shell:
+        """
+        zstdcat {input.alignment} | {VG_BIN} surject -t {threads} -x {input.sampled_gbz} -G - -b -n CHM13 2> {log} | \
+            samtools sort -@ {threads} -T {resources.tmpdir}/{wildcards.sample_id}_unfiltered -o {resources.tmpdir}/{wildcards.sample_id}.unfiltered.surjected_to_chm13.sorted.bam - && \
+            samtools index -@ {threads} {resources.tmpdir}/{wildcards.sample_id}.unfiltered.surjected_to_chm13.sorted.bam && \
+            mv {resources.tmpdir}/{wildcards.sample_id}.unfiltered.surjected_to_chm13.sorted.bam {output.surjected_chm13_bam} && \
+            mv {resources.tmpdir}/{wildcards.sample_id}.unfiltered.surjected_to_chm13.sorted.bam.bai {output.surjected_chm13_bam}.bai 2>> {log}
+        """
+
 
 rule parse_gaf:
     output:
@@ -222,6 +280,29 @@ rule parse_gaf:
         python3 {input.script} {input.gaf} > {output.file} 2> {log}
         """
 
+rule surject_filtered_gam_to_chm13:
+    output:
+        surjected_chm13_bam="results_hs/alignment/hs-{k}{ds}/{sample_id}/alignments-combined.processed.surjected_to_chm13.sorted.bam"
+    input:
+        processed_gaf="results_hs/alignment/hs-{k}{ds}/{sample_id}/alignments-combined.processed.gaf",
+        chm13_reference=config["chm13_ref"],
+        sampled_gbz="results_hs/graph/{sample_id}/{sample_id}-{k}{ds}-sampled.gbz"
+    log: "logs/{sample_id}/hs-{k}{ds}/surject_filtered_gam_to_chm13.log"
+    benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/surject_filtered_gam_to_chm13.benchmark.txt"
+    threads: 64
+    resources:
+        mem_mb=100000,
+        cores=64,
+        slurm_partition="long",
+        tmpdir=config["TMPDIR"]
+    shell:
+        """
+        {VG_BIN} surject -t {threads} -x {input.sampled_gbz} -G {input.processed_gaf} -b -n CHM13 2> {log} | \
+            samtools sort -@ {threads} -T {resources.tmpdir}/{wildcards.sample_id}_filtered -o {resources.tmpdir}/{wildcards.sample_id}.filtered.surjected_to_chm13.sorted.bam - && \
+            samtools index -@ {threads} {resources.tmpdir}/{wildcards.sample_id}.filtered.surjected_to_chm13.sorted.bam && \
+            mv {resources.tmpdir}/{wildcards.sample_id}.filtered.surjected_to_chm13.sorted.bam {output.surjected_chm13_bam} && \
+            mv {resources.tmpdir}/{wildcards.sample_id}.filtered.surjected_to_chm13.sorted.bam.bai {output.surjected_chm13_bam}.bai 2>> {log}
+        """
 
 if config.get("RUN_GBZ_QUERY", False):
     ### Use GBZ base for DB construction and querying ###
@@ -240,7 +321,7 @@ if config.get("RUN_GBZ_QUERY", False):
             slurm_partition=choose_partition(3)
         shell:
             """
-            vg chains -p -o {output.chains} {input.gbz} {input.distance_index} > {log} 2>&1
+            {VG_BIN} chains -p -o {output.chains} {input.gbz} {input.distance_index} > {log} 2>&1
             """
     
     rule generate_gbz_db:
@@ -278,68 +359,12 @@ if config.get("RUN_GBZ_QUERY", False):
             """
             set -e -o pipefail
             echo "Sorting GAF and creating GBWT index..."
-            vg gamsort --progress --threads {threads} --gbwt-output {output.gbwt} --gaf-input {input.combined_gaf} | bgzip --threads 16 > {output.gaf}
+            {VG_BIN} gamsort --progress --threads {threads} --gbwt-output {output.gbwt} --gaf-input {input.combined_gaf} | bgzip --threads 16 > {output.gaf}
             
             echo "Creating GAF database..."
             gaf2db -o {output.gaf_db} -g {output.gbwt} --block-size 10 {output.gaf}
             """
             
-    # rule find_chunk_points_for_parallelising_query:
-    #     output:
-    #         chunk_points_tsv="results_hs/graph/{sample_id}/{sample_id}-{k}{ds}-sampled.chunk_points.tsv"
-    #     input:
-    #         snarl_tree_map="/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/snarl_tree_builder_cpp/snarl_tree_map.json",
-    #         pg_vg="results_hs/graph/{sample_id}/{sample_id}-{k}{ds}-sampled.pg.vg",
-    #         index="results_hs/graph/{sample_id}/{sample_id}-{k}{ds}-sampled.dist"
-    #     params:
-    #         chunk_point_finding=config["CHUNK_POINT_FINDING"]["bin"],
-    #         target_leaf_snarls=config["CHUNK_POINT_FINDING"]["target_leaf_snarls"]
-    #     benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/find_chunk_points_for_parallelising_query.benchmark.txt"
-    #     log: "logs/{sample_id}/hs-{k}{ds}/find_chunk_points_for_parallelising_query.log"
-    #     threads: 64
-    #     resources:
-    #         mem_mb=lambda wildcards, input, attempt: get_mem_mb(input, buffer_factor=1.2, min_mb=500),
-    #         runtime=30*60,
-    #         slurm_partition=choose_partition(30)
-    #     shell:
-    #         """
-    #         {params.chunk_point_finding} -j {input.snarl_tree_map} -g {input.pg_vg} -i {input.index} \
-    #         -c {output.chunk_points_tsv} -n {threads} -t {params.target_leaf_snarls} > {log} 2>&1
-    #         """
-    
-    ## QUERY USING GBZ DB
-    # rule query_gbz_gaf_db:
-    #     output:
-    #         subgraph_gaf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/query/subgraph.gaf",
-    #         subgraph_gfa="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/query/subgraph.gfa",
-    #         subgraph_pg_vg="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/query/subgraph.pg.vg",
-    #         subgraph_pg_dist="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/query/subgraph.pg.dist"
-    #     input:
-    #         gbz_db="results_hs/graph/{sample_id}/gbz_db/{sample_id}-{k}{ds}-sampled.gbz.db",
-    #         gaf_db="results_hs/alignment/hs-{k}{ds}/{sample_id}/gaf_db/alignments-combined.processed.sorted.gaf.db"
-    #     params:
-    #         contig=config['region']['chromosome'],
-    #         interval=config['region']['start'] + ".." + config['region']['end'],
-    #     benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/query_gbz_gaf_db.benchmark.txt"
-    #     log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/query_gbz_gaf_db.log"
-    #     threads: 16
-    #     resources:
-    #         mem_mb=lambda wildcards, input, attempt: get_mem_mb(input, buffer_factor=1.2, min_mb=500),
-    #         runtime=300*60,
-    #         slurm_partition=choose_partition(300)
-    #     shadow: "copy-minimal"
-    #     run:
-    #         import subprocess
-    #         # query the given interval to get the reads and subgraph
-    #         query_cmd = (
-    #             f"query --sample CHM13 --contig {params.contig} --context 0 --snarls --interval {params.interval} "
-    #             f"--gaf-base {input.gaf_db} --gaf-output {output.subgraph_gaf} {input.gbz_db} > {output.subgraph_gfa} 2>> {log}"
-    #         )
-    #         subprocess.run(query_cmd, shell=True, check=True)
-            
-    #         # Redirecting stderr to the log file for better debugging.
-    #         subprocess.run(f"vg convert -g {output.subgraph_gfa} -p > {output.subgraph_pg_vg} 2>> {log}", shell=True, check=True)        
-    #         subprocess.run(f"vg index {output.subgraph_pg_vg} --threads {threads} --dist-name {output.subgraph_pg_dist} 2>> {log}", shell=True, check=True)
 
     rule stage_reads_fasta:
         output:
@@ -397,6 +422,7 @@ if config.get("RUN_GBZ_QUERY", False):
     rule query_gbz_gaf_db_using_between:
         output:
             subgraph_gaf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/query/subgraph.gaf",
+            subgraph_gfa="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/query/subgraph.gfa",
             subgraph_pg_vg="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/query/subgraph.pg.vg",
             subgraph_pg_dist="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/query/subgraph.pg.dist",
             flag_for_query_done="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/query/done-query.txt"
@@ -404,6 +430,7 @@ if config.get("RUN_GBZ_QUERY", False):
             flag_for_done="results_hs/hs-{k}{ds}/{sample_id}/query/done-staging.txt"
         params:
             chain_bounds=get_chain_bounds_for_chunk,
+            vg_bin=VG_BIN,
             db_prefix=lambda wildcards: config['TMPDIR'] + f"/{wildcards.sample_id}-{wildcards.k}{wildcards.ds}",
             chunk_files_prefix=lambda wildcards: config['TMPDIR'] + f"/{wildcards.sample_id}-{wildcards.k}{wildcards.ds}-{wildcards.region_id}-{wildcards.chunk_id}-query"
         benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/query_gbz_gaf_db_using_between.benchmark.txt"
@@ -421,8 +448,9 @@ if config.get("RUN_GBZ_QUERY", False):
 
             echo "Querying the given interval to get the reads and subgraph..." > {log}
 
-            if [ -f {params.chunk_files_prefix}.subgraph.gaf ] && [ -f {params.chunk_files_prefix}.subgraph.pg.vg ] && [ -f {params.chunk_files_prefix}.subgraph.pg.dist ]; then
+            if [ -f {params.chunk_files_prefix}.subgraph.gaf ] &&  [ -f {params.chunk_files_prefix}.subgraph.gfa ] &&[ -f {params.chunk_files_prefix}.subgraph.pg.vg ] && [ -f {params.chunk_files_prefix}.subgraph.pg.dist ]; then
                 echo "Subgraph files already exist, skipping query..." >> {log}
+                rsync -av --progress {params.chunk_files_prefix}.subgraph.gaf {output.subgraph_gaf} 2>> {log}
                 rsync -av --progress {params.chunk_files_prefix}.subgraph.gaf {output.subgraph_gaf} 2>> {log}
                 rsync -av --progress {params.chunk_files_prefix}.subgraph.pg.vg {output.subgraph_pg_vg} 2>> {log}
                 rsync -av --progress {params.chunk_files_prefix}.subgraph.pg.dist {output.subgraph_pg_dist} 2>> {log}
@@ -434,14 +462,14 @@ if config.get("RUN_GBZ_QUERY", False):
                 --gaf-base {params.db_prefix}-alignments-combined.processed.sorted.gaf.db \
                 --gaf-output {params.chunk_files_prefix}.subgraph.gaf {params.db_prefix}-sampled.gbz.db > {params.chunk_files_prefix}.subgraph.gfa 2>> {log}
             
-            vg convert -g {params.chunk_files_prefix}.subgraph.gfa -p > {params.chunk_files_prefix}.subgraph.pg.vg 2>> {log}
-            rm -rf {params.chunk_files_prefix}.subgraph.gfa
+            {params.vg_bin} convert -g {params.chunk_files_prefix}.subgraph.gfa -p > {params.chunk_files_prefix}.subgraph.pg.vg 2>> {log}
             
-            vg index {params.chunk_files_prefix}.subgraph.pg.vg --threads {threads} --dist-name {params.chunk_files_prefix}.subgraph.pg.dist 2>> {log}
+            {params.vg_bin} index {params.chunk_files_prefix}.subgraph.pg.vg --threads {threads} --dist-name {params.chunk_files_prefix}.subgraph.pg.dist 2>> {log}
 
             echo "Copying outputs to results directory..." >> {log}
             mkdir -p results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/query
             rsync -av --progress {params.chunk_files_prefix}.subgraph.gaf {output.subgraph_gaf} 2>> {log}
+            rsync -av --progress {params.chunk_files_prefix}.subgraph.gfa {output.subgraph_gfa} 2>> {log}
             rsync -av --progress {params.chunk_files_prefix}.subgraph.pg.vg {output.subgraph_pg_vg} 2>> {log}
             rsync -av --progress {params.chunk_files_prefix}.subgraph.pg.dist {output.subgraph_pg_dist} 2>> {log}
 
@@ -478,7 +506,6 @@ if config.get("RUN_GBZ_QUERY", False):
     #         rm -rf {params.chunk_files_prefix}*
     #         """
 
-
     if not config.get("USE_FULL_GRAPH"):
 
         # rule generate_anchors_dictionary_with_subgraph:
@@ -505,6 +532,8 @@ if config.get("RUN_GBZ_QUERY", False):
             output:
                 anchors="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/anchors/subgraph.anchors.json.extended.jsonl",
                 reliable="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/anchors/subgraph.anchors.json.reliable_snarls.tsv",
+                pre_reliable_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/anchors/subgraph.anchors.json.subgraph.sizes.pre_reliable.tsv",
+                extended_sizes_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/anchors/subgraph.anchors.json.subgraph.sizes.extended.tsv",
                 # reads_processed_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/anchors/subgraph.anchors.json.reads_processed.tsv",
                 chunked_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/{sample_id}.subregion.fasta"
             input:
@@ -578,6 +607,8 @@ if config.get("RUN_GBZ_QUERY", False):
                     if [ -z "${{OUTPUT_ALL_FILES}}" ]; then
                         rsync -av --progress {params.anchors_files_prefix}.anchors.json.extended.jsonl {output.anchors} 2>> {log}
                         rsync -av --progress {params.anchors_files_prefix}.anchors.json.reliable_snarls.tsv {output.reliable} 2>> {log}
+                        rsync -av --progress {params.anchors_files_prefix}.anchors.json.subgraph.sizes.pre_reliable.tsv {output.pre_reliable_tsv} 2>> {log}
+                        rsync -av --progress {params.anchors_files_prefix}.anchors.json.subgraph.sizes.extended.tsv {output.extended_sizes_tsv} 2>> {log}
                     else
                         for f in {params.anchors_files_prefix}.anchors.json.*; do
                             suffix="${{f##*.anchors.json.}}"
@@ -597,9 +628,98 @@ if config.get("RUN_GBZ_QUERY", False):
 
                 if [ -z "${{OUTPUT_ALL_FILES}}" ]; then
                     echo "Cleaning up query results..." >> {log}
-                    rm -rf $chunk_id_dir/query/subgraph.* 2>> {log}
+                    rm -rf $chunk_id_dir/query/subgraph.pg.* 2>> {log}
                 fi
                 """
+        
+        if config["RUN_SHASTA2_PER_CHUNK"]["turn_on"] and config["RUN_SHASTA2_PER_CHUNK"]["anchor_type"] == "external":
+            ANCHOR_LENGTH = get_anchor_length_from_vg_anchors_conf(anchors_conf=config["VG_ANCHORS"]["conf"])
+            MIN_ANCHOR_COVERAGE = config["RUN_SHASTA2_PER_CHUNK"]["min_anchor_coverage"]
+
+            rule copy_anchors_dir_for_shasta2:
+                """Snapshot the chunk's anchors/ dir into anchors_{ANCHOR_LENGTH}/ so every change to
+                ANCHOR_LENGTH produces a unique, immutable anchor input set. All downstream shasta2
+                rules in 'external' mode read from this snapshot rather than the live anchors/ dir."""
+                output:
+                    jsonl=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/anchors_{ANCHOR_LENGTH}/subgraph.anchors.json.extended.jsonl"
+                input:
+                    src_jsonl="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/anchors/subgraph.anchors.json.extended.jsonl"
+                params:
+                    src_dir=lambda wc: f"results_hs/hs-{wc.k}{wc.ds}/{wc.sample_id}/{wc.region_id}/{wc.chunk_id}/anchors",
+                    dst_dir=lambda wc: f"results_hs/hs-{wc.k}{wc.ds}/{wc.sample_id}/{wc.region_id}/{wc.chunk_id}/anchors_{ANCHOR_LENGTH}"
+                log: f"logs/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/copy_anchors_dir_a{ANCHOR_LENGTH}.log"
+                resources:
+                    cores=1, mem_mb=4000, disk_mb=20000, slurm_partition="short"
+                shell:
+                    r"""
+                    set -euo pipefail
+                    mkdir -p {params.dst_dir}
+                    rsync -a --delete {params.src_dir}/ {params.dst_dir}/ > {log} 2>&1
+                    test -s {output.jsonl}
+                    """
+
+            rule filter_anchors_by_coverage:
+                """Filter the snapshotted anchors JSON by coverage (reads per anchor).
+
+                The extended anchors file is ONE big JSON array of records
+                    [ "<anchor_path>", [ [read_uuid, orient, start, end], ... ] ]
+                where an anchor's coverage = len(reads sub-array). We keep only records
+                with coverage >= MIN_ANCHOR_COVERAGE and write them back as a JSON array
+                in the same shape, into anchors_{ANCHOR_LENGTH}_mac{MIN_ANCHOR_COVERAGE}/."""
+                output:
+                    cov_filtered_jsonl=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/anchors_{ANCHOR_LENGTH}_mac{MIN_ANCHOR_COVERAGE}/subgraph.anchors.json.extended.jsonl"
+                input:
+                    copied_jsonl=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/anchors_{ANCHOR_LENGTH}/subgraph.anchors.json.extended.jsonl"
+                log: f"logs/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/filter_anchors_by_coverage_{ANCHOR_LENGTH}_mac{MIN_ANCHOR_COVERAGE}.log"
+                resources:
+                    # mem scales with the anchors-file size (read into memory as text);
+                    # 444MB on chunk 84 -> ~1GB peak. Bump for very large chunks.
+                    cores=1, mem_mb=16000, disk_mb=20000, slurm_partition="short"
+                run:
+                    import os
+                    os.makedirs(os.path.dirname(output.cov_filtered_jsonl), exist_ok=True)
+                    total, kept = filter_anchors_by_coverage(
+                        in_jsonl=input.copied_jsonl,
+                        out_jsonl=output.cov_filtered_jsonl,
+                        min_coverage=MIN_ANCHOR_COVERAGE,
+                    )
+                    pct = (100.0 * kept / total) if total else 0.0
+                    with open(log[0], "w") as lg:
+                        lg.write(f"min_coverage={MIN_ANCHOR_COVERAGE} anchors_in={total} "
+                                 f"kept={kept} ({pct:.1f}%) dropped={total - kept}\n")
+
+            rule anchor_generation_for_shasta2:
+                output:
+                    pga_anchors_for_shasta2=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/anchors_{ANCHOR_LENGTH}_mac{MIN_ANCHOR_COVERAGE}_shasta2/pga_anchors_for_shasta2-Names.data"
+                input:
+                    pga_anchors=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/anchors_{ANCHOR_LENGTH}_mac{MIN_ANCHOR_COVERAGE}/subgraph.anchors.json.extended.jsonl",
+                    reads_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/{sample_id}.subregion.fasta",
+                params:
+                    output_prefix=lambda wc: f"results_hs/hs-{wc.k}{wc.ds}/{wc.sample_id}/{wc.region_id}/{wc.chunk_id}/anchors_{ANCHOR_LENGTH}_mac{MIN_ANCHOR_COVERAGE}_shasta2/pga_anchors_for_shasta2"
+                container: SHASTA2_CONTAINER
+                benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/anchor_generation_for_shasta2.benchmark.txt"
+                log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/anchor_generation_for_shasta2.log"
+                resources:
+                    cores=1,
+                    mem_mb=20000,
+                    disk_mb=20000,
+                    slurm_partition="short"
+                shell:
+                    r"""
+                    set -euo pipefail
+
+                    mkdir -p "$(dirname {output.pga_anchors_for_shasta2})"
+
+                    # Use the shasta2 module bundled in the container (/workspace),
+                    # not a host copy, so the environment always matches the shasta2.so build.
+                    python3 /workspace/test_shasta2.py convert \
+                      --anchors-json {input.pga_anchors} \
+                      --reads-fasta {input.reads_fasta} \
+                      --output-name {params.output_prefix} \
+                      >> {log} 2>&1
+
+                    test -s "{output.pga_anchors_for_shasta2}"
+                    """
         
         if config.get("RUN_DEBUGGING"):
 
@@ -631,39 +751,6 @@ if config.get("RUN_GBZ_QUERY", False):
                     Rscript {input.scripts_dir}/reliable_snarl_stats_test.R $reliable_snarls_tsv $snarl_compatibility_json $snarl_coverage_json $snarl_allelic_coverage_json $snarl_allelic_coverage_extended_json $snarl_variant_type_json $snarl_positions_tsv $output_dir >> {log} 2>&1
                     """
             
-
-        # if not config.get("USE_SHASTA2"):
-            
-            # rule get_anchors_from_gaf_with_subgraph:
-            #     output:
-            #         anchors="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/anchors/subgraph.anchors.json.extended.jsonl",
-            #         params_log="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/anchors/params_run.log",
-            #         **({} if not config.get("RUN_DEBUGGING") else {"read_processed_tsv": "results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/anchors/subgraph.anchors.json.reads_processed.tsv"})
-            #     input:
-            #         vg_anchors_config=config["VG_ANCHORS"]["conf"],
-            #         anchors_dictionary="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/anchors/subgraph.pkl",
-            #         chunked_gaf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/query/subgraph.gaf",
-            #         subgraph_pg_vg="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/query/subgraph.pg.vg",
-            #         chunked_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/{sample_id}.subregion.fasta"
-            #     params:
-            #         processes=8
-            #     benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/get_anchors_from_gaf_with_subgraph.benchmark.txt"
-            #     log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/get_anchors_from_gaf_with_subgraph.log"
-            #     group: "query"
-            #     resources:
-            #         mem_mb=80000,
-            #         disk_mb=0,
-            #         slurm_partition="long"
-            #     shell:
-            #         """
-            #         $(which vg-anchors) --config {input.vg_anchors_config} get-anchors \
-            #             --dictionary {input.anchors_dictionary} \
-            #             --threads {params.processes} \
-            #             --graph {input.subgraph_pg_vg} \
-            #             --alignment {input.chunked_gaf} \
-            #             --fasta {input.chunked_fasta} \
-            #             --output results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/anchors/subgraph.anchors.json > {log} 2>&1
-            #        """
 
     
     else:
@@ -728,7 +815,7 @@ else:
         threads: 64
         shell:
             """
-            vg gamsort -t {threads} -p -G {input.combined_gaf} | bgzip -c > {output.sorted_gaf}
+            {VG_BIN} gamsort -t {threads} -p -G {input.combined_gaf} | bgzip -c > {output.sorted_gaf}
             tabix -@ {threads} -p gaf {output.sorted_gaf}
             """
 
@@ -746,6 +833,7 @@ else:
             region="CHM13#0#" + config['region']['chromosome'] + ":" + config['region']['start'] + "-" + config['region']['end'],
             region_underscore="_0_CHM13#0#" + config['region']['chromosome'] + "_" + config['region']['start'] + "_" + config['region']['end'],
             prefix="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/chunk/subgraph",
+            vg_bin=VG_BIN,
             region_id=config["region_id"]
         benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/vg_chunk.benchmark.txt"
         log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/vg_chunk.log"
@@ -756,10 +844,10 @@ else:
             slurm_partition=choose_partition(100)
         shell:
             """
-            vg chunk -a {input.sorted_gaf} -F -g -x {input.sampled_gbz} -p {params.region} -S {input.snarls} --trace -t {threads} -b {params.prefix} > {output.subgraph_vg}
+            {params.vg_bin} chunk -a {input.sorted_gaf} -F -g -x {input.sampled_gbz} -p {params.region} -S {input.snarls} --trace -t {threads} -b {params.prefix} > {output.subgraph_vg}
             mv {params.prefix}{params.region_underscore}.gaf {output.chunked_gaf}
-            vg convert -p {output.subgraph_vg} > {output.subgraph_pg_vg}
-            vg convert -f {output.subgraph_pg_vg} > {output.subgraph_pg_gfa}
+            {params.vg_bin} convert -p {output.subgraph_vg} > {output.subgraph_pg_vg}
+            {params.vg_bin} convert -f {output.subgraph_pg_vg} > {output.subgraph_pg_gfa}
             """
 
     rule annotate_gam_gaf_with_refpos:
@@ -777,9 +865,9 @@ else:
         shell:
             """
             sort {input.chunked_gaf} | uniq > {output.chunked_gaf_uniq}
-            vg convert --gaf-to-gam {output.chunked_gaf_uniq} {input.sampled_gbz} > {output.chunked_gam}
-            vg annotate -x {input.sampled_gbz} -a {output.chunked_gam} -p -P -t {threads} > {output.annotated_gam}
-            vg view -a {output.annotated_gam} -j | python {input.script} --gaf {output.chunked_gaf_uniq} --output {output.annotated_gaf}
+            {VG_BIN} convert --gaf-to-gam {output.chunked_gaf_uniq} {input.sampled_gbz} > {output.chunked_gam}
+            {VG_BIN} annotate -x {input.sampled_gbz} -a {output.chunked_gam} -p -P -t {threads} > {output.annotated_gam}
+            {VG_BIN} view -a {output.annotated_gam} -j | python {input.script} --gaf {output.chunked_gaf_uniq} --output {output.annotated_gaf}
             """
 
     rule vg_index_dist:
@@ -787,12 +875,14 @@ else:
             subgraph_pg_dist="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/chunk/subgraph.pg.dist"
         input:
             subgraph_pg_vg="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/chunk/subgraph.pg.vg"
+        params:
+            vg_bin=VG_BIN
         benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/vg_index_dist.benchmark.txt"
         log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/vg_index_dist.log"
         threads: 16
         shell:
             """
-            vg index {input.subgraph_pg_vg} --threads {threads} --dist-name {output.subgraph_pg_dist}
+            {params.vg_bin} index {input.subgraph_pg_vg} --threads {threads} --dist-name {output.subgraph_pg_dist}
             """
 
     rule generate_anchors_dictionary:
@@ -867,10 +957,7 @@ rule gate_all_queries_complete:
     output:
         all_queries_done="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/gates/all_queries_done.txt"
     input:
-        all_queries=lambda wildcards: expand("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/query/done-query.txt", 
-                                               k=wildcards.k, ds=wildcards.ds, 
-                                               sample_id=wildcards.sample_id, region_id=wildcards.region_id, 
-                                               chunk_id=CHUNKS)
+        all_queries=aggregate_chunk_queries
     resources:
         mem_mb=10,
         slurm_partition="short"
@@ -886,10 +973,7 @@ rule get_all_chunks_reliability_stats:
         all_chunks_reliability_stats=get_output_file_name_for_reliability_stats()
     input:
         scripts_dir="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts",
-        all_anchors=lambda wildcards: expand("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/anchors/subgraph.anchors.json.extended.jsonl",
-                                            k=wildcards.k, ds=wildcards.ds,
-                                            sample_id=wildcards.sample_id, region_id=wildcards.region_id,
-                                            chunk_id=CHUNKS)
+        all_anchors=aggregate_chunk_anchors
     params:
         results_dir="results_hs/hs-{k}{ds}/{sample_id}/{region_id}"
     benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/get_all_chunks_reliability_stats.benchmark.txt"
@@ -926,15 +1010,14 @@ if config.get("ASSEMBLE_CHUNKS") and config.get("ASSEMBLE_ENTIRE_CHROMOSOME"):
         output:
             combined_jsons_created="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/gates/combined_jsons_created.txt"
         input:
-            all_anchors=lambda wildcards: expand("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/anchors/subgraph.anchors.json.extended.jsonl", 
-                                                k=wildcards.k, ds=wildcards.ds, 
-                                                sample_id=wildcards.sample_id, region_id=wildcards.region_id, 
-                                                chunk_id=CHUNKS)
+            all_anchors=aggregate_chunk_anchors
         log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/combined/create_combined_anchors_jsons.log"
         benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/combined/create_combined_anchors_jsons.benchmark.txt"
         params:
             processes=8,
-            tsv_file=config["CHUNK_POINT_FINDING"]["tsv"]
+            tsv_file=lambda wc: get_output_file_name_for_chunking_tsv().format(
+                sample_id=wc.sample_id, k=wc.k, ds=wc.ds
+            )
         resources:
             mem_mb=35000,
             cores=1,
@@ -1091,130 +1174,823 @@ if config.get("ASSEMBLE_CHUNKS") and config.get("ASSEMBLE_ENTIRE_CHROMOSOME"):
 
 #### FOR CHUNKS #####
 if config.get("ASSEMBLE_CHUNKS") and not config.get("ASSEMBLE_ENTIRE_CHROMOSOME"):
+    if not config["RUN_SHASTA2_PER_CHUNK"]["turn_on"]:
+        rule run_shasta_assembly:
+            output: touch("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/ShastaRun_{p_k_c}/Assembly.fasta")
+            input:
+                shasta=config["SHASTA"]["bin"],
+                shasta_conf=config["SHASTA"]["conf"],
+                chunked_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/{sample_id}.subregion.fasta",
+                anchors="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/anchors/subgraph.anchors.json.extended.jsonl",
+                gate="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/gates/all_queries_done.txt"
+            threads: 16
+            benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/run_shasta_assembly_{p_k_c}.benchmark.txt"
+            log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/run_shasta_assembly_{p_k_c}.log"
+            resources:
+                # shasta_slots=1,
+                mem_mb=128000,
+                # mem_mb=12000,
+                cores=16,
+                slurm_partition="medium"
+            shell:
+                """
+                set -x
 
-    rule run_shasta_assembly:
-        output: touch("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/ShastaRun_{p_k_c}/Assembly.fasta")
-        input:
-            shasta=config["SHASTA"]["bin"],
-            shasta_conf=config["SHASTA"]["conf"],
-            chunked_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/{sample_id}.subregion.fasta",
-            anchors="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/anchors/subgraph.anchors.json.extended.jsonl",
-            gate="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/gates/all_queries_done.txt"
-        threads: 16
-        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/run_shasta_assembly_{p_k_c}.benchmark.txt"
-        log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/run_shasta_assembly_{p_k_c}.log"
-        resources:
-            # shasta_slots=1,
-            mem_mb=12000,
-            cores=16,
-            slurm_partition="medium"
-        shell:
-            """
-            set -x
+                # if anchors.json is empty, then exit the rule without error
+                if [ ! -s {input.anchors} ]; then
+                    echo "Anchors file is empty, exiting..." > {log}
+                else
+                    ## make a copy of the anchors.json for Shasta
+                    rsync -av --progress {input.anchors} results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/shasta/anchors.json
+                    rm -rf results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/shasta/ShastaRun_{wildcards.p_k_c}
 
-            # if anchors.json is empty, then exit the rule without error
-            if [ ! -s {input.anchors} ]; then
-                echo "Anchors file is empty, exiting..." > {log}
-            else
-                ## make a copy of the anchors.json for Shasta
-                rsync -av --progress {input.anchors} results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/shasta/anchors.json
-                rm -rf results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/shasta/ShastaRun_{wildcards.p_k_c}
+                    {input.shasta} --input {input.chunked_fasta} --assemblyDirectory results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/shasta/ShastaRun_{wildcards.p_k_c} \
+                        --config {input.shasta_conf} --threads {threads} --anchors results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/shasta/anchors.json > {log} 2>&1
+                fi
+                """
 
-                {input.shasta} --input {input.chunked_fasta} --assemblyDirectory results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/shasta/ShastaRun_{wildcards.p_k_c} \
-                    --config {input.shasta_conf} --threads {threads} --anchors results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/shasta/anchors.json > {log} 2>&1
-            fi
-            """
+        rule align_assembly_to_chunked_reference:
+            # touch() removed so partial reruns can't leave stale csv.
+            output:
+                paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/assembly_alignment/{p_k_c}/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.paf",
+                csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/assembly_alignment/{p_k_c}/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.csv"
+            input:
+                analyzePaf_bin=config["ANALYSEPAF"]["bin"],
+                hg002_reference_chunked="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v1_1_ref"],
+                subregion_shasta_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/ShastaRun_{p_k_c}/Assembly.fasta"
+            params:
+                asm_preset=config["MINIMAP"]["asmPreset"]
+            benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/align_assembly_to_reference_{asm_preset}_{p_k_c}.benchmark.txt"
+            log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/align_assembly_to_reference_{asm_preset}_{p_k_c}.log"
+            priority: -10
+            container: "docker://mkolmogo/card_minimap2:2.23"
+            threads: 2
+            resources:
+                mem_mb=25000,
+                disk_mb=25000,
+                cores=2,
+                slurm_partition="short"
+            shell:
+                """
+                # Clean any stale outputs from an interrupted prior run so
+                # analyzePaf never reads a partial PAF.
+                rm -f {output.paf} {output.csv}
 
-    rule align_assembly_to_chunked_reference:
-        output:
-            paf=touch("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/assembly_alignment/{p_k_c}/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.paf"),
-            csv=touch("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/assembly_alignment/{p_k_c}/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.csv")
-        input:
-            analyzePaf_bin=config["ANALYSEPAF"]["bin"],
-            hg002_reference_chunked="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v1_1_ref"],
-            subregion_shasta_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/ShastaRun_{p_k_c}/Assembly.fasta"
-        params:
-            asm_preset=config["MINIMAP"]["asmPreset"]
-        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/align_assembly_to_reference_{asm_preset}_{p_k_c}.benchmark.txt"
-        log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/align_assembly_to_reference_{asm_preset}_{p_k_c}.log"
-        priority: -10
-        container: "docker://mkolmogo/card_minimap2:2.23"
-        threads: 2
-        resources:
-            mem_mb=25000,
-            disk_mb=25000,
-            cores=2,
-            slurm_partition="short"
-        shell:
-            """
-            # if subregion_shasta_assembly is empty, then exit the rule without error
-            if [ ! -s {input.subregion_shasta_assembly} ]; then
-                echo "Chunk's Shasta assembly is empty, skipping alignment..." > {log}
-            else
-                minimap2 -t {threads} -I 20G -cx {params.asm_preset} -K 1M --eqx --cs {input.hg002_reference_chunked} {input.subregion_shasta_assembly} > {output.paf}
-                {input.analyzePaf_bin} \
-                    --input {output.paf} \
-                        --output results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/assembly_alignment/{wildcards.p_k_c}/{wildcards.sample_id}_{wildcards.region_id}_ZOOMED_shasta_to_hg002_minimap_{wildcards.asm_preset} \
-                        --pixelsPerMb 100 --minAlignmentQuality 1 --minAlignmentLength 0 > {log} 2>&1
-            fi
-            """
+                if [ ! -s {input.subregion_shasta_assembly} ]; then
+                    echo "Chunk's Shasta assembly is empty, skipping alignment..." > {log}
+                    touch {output.paf} {output.csv}
+                else
+                    minimap2 -t {threads} -I 20G -cx {params.asm_preset} -K 1M --eqx --cs {input.hg002_reference_chunked} {input.subregion_shasta_assembly} > {output.paf}
+                    {input.analyzePaf_bin} \
+                        --input {output.paf} \
+                            --output results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/assembly_alignment/{wildcards.p_k_c}/{wildcards.sample_id}_{wildcards.region_id}_ZOOMED_shasta_to_hg002_minimap_{wildcards.asm_preset} \
+                            --pixelsPerMb 100 --minAlignmentQuality 1 --minAlignmentLength 0 > {log} 2>&1
+                fi
+                """
 
-    rule align_assembly_to_chunked_reference_get_bam_bai:
-        output:
-            bam="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/assembly_alignment/{p_k_c}/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.bam",
-            bai="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/assembly_alignment/{p_k_c}/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.bai"
-        input:
-            hg002_reference_chunked="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v1_1_ref"],
-            subregion_shasta_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/ShastaRun_{p_k_c}/Assembly.fasta"
-        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/align_assembly_to_reference_get_bam_bai_{asm_preset}_{p_k_c}.benchmark.txt"
-        log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/align_assembly_to_reference_get_bam_bai_{asm_preset}_{p_k_c}.log"
-        priority: -10
-        threads: 2
-        resources:
-            mem_mb=25000,
-            disk_mb=25000,
-            cores=2,
-            slurm_partition="short"
-        shell:
-            """
-            # if subregion_shasta_assembly is empty, then exit the rule without error
-            if [ ! -s {input.subregion_shasta_assembly} ]; then
-                echo "Chunk's Shasta assembly is empty, skipping alignment..." > {log}
-                touch {output.bam} {output.bai}
-            else
-                minimap2 -t {threads} -I 20G -ax {wildcards.asm_preset} -K 1M --eqx --cs {input.hg002_reference_chunked} {input.subregion_shasta_assembly} | \\
-                    samtools view -bS - | \\
-                    samtools sort -@ {threads} -o {output.bam} && \\
-                samtools index {output.bam} {output.bai}
-            fi
-            """
+        rule run_lassen_on_assembly_alignment:
+            """Run lassen (https://github.com/paoloshasta/lassen) on the chunk's PAF.
+            Lassen requires the PAF to be generated with minimap2 --eqx, which the
+            align_assembly_to_chunked_reference rule already does."""
+            output:
+                summary_csv=touch("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/assembly_alignment/{p_k_c}/lassen_{asm_preset}/Summary.csv"),
+                summary_html=touch("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/assembly_alignment/{p_k_c}/lassen_{asm_preset}/Summary.html"),
+                details_csv=touch("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/assembly_alignment/{p_k_c}/lassen_{asm_preset}/Details.csv")
+            input:
+                lassen_bin=config["LASSEN"]["bin"],
+                paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/assembly_alignment/{p_k_c}/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.paf",
+                reference="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v1_1_ref"],
+                assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/ShastaRun_{p_k_c}/Assembly.fasta"
+            params:
+                outdir="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/assembly_alignment/{p_k_c}/lassen_{asm_preset}"
+            benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/run_lassen_{asm_preset}_{p_k_c}.benchmark.txt"
+            log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/run_lassen_{asm_preset}_{p_k_c}.log"
+            priority: -10
+            threads: 1
+            resources:
+                mem_mb=8000,
+                cores=1,
+                slurm_partition="short"
+            shell:
+                """
+                # If the PAF or assembly is empty (e.g., upstream skip), exit cleanly.
+                if [ ! -s {input.paf} ] || [ ! -s {input.assembly} ]; then
+                    echo "PAF or assembly is empty, skipping lassen..." > {log}
+                else
+                    # lassen requires --output to NOT already exist (it creates it).
+                    rm -rf {params.outdir}
+                    mkdir -p $(dirname {params.outdir})
+                    {input.lassen_bin} \
+                        --assembly {input.assembly} \
+                        --reference {input.reference} \
+                        --paf {input.paf} \
+                        --output {params.outdir} > {log} 2>&1
+                fi
+                """
+
+        rule align_assembly_to_chunked_reference_get_bam_bai:
+            output:
+                bam="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/assembly_alignment/{p_k_c}/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.bam",
+                bai="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/assembly_alignment/{p_k_c}/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.bai"
+            input:
+                hg002_reference_chunked="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v1_1_ref"],
+                subregion_shasta_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/ShastaRun_{p_k_c}/Assembly.fasta"
+            benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/align_assembly_to_reference_get_bam_bai_{asm_preset}_{p_k_c}.benchmark.txt"
+            log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/align_assembly_to_reference_get_bam_bai_{asm_preset}_{p_k_c}.log"
+            priority: -10
+            threads: 2
+            resources:
+                mem_mb=25000,
+                disk_mb=25000,
+                cores=2,
+                slurm_partition="short"
+            shell:
+                """
+                # if subregion_shasta_assembly is empty, then exit the rule without error
+                if [ ! -s {input.subregion_shasta_assembly} ]; then
+                    echo "Chunk's Shasta assembly is empty, skipping alignment..." > {log}
+                    touch {output.bam} {output.bai}
+                else
+                    minimap2 -t {threads} -I 20G -ax {wildcards.asm_preset} -K 1M --eqx --cs {input.hg002_reference_chunked} {input.subregion_shasta_assembly} | \\
+                        samtools view -bS - | \\
+                        samtools sort -@ {threads} -o {output.bam} && \\
+                    samtools index {output.bam} {output.bai}
+                fi
+                """
+
+        # rule align_assembly_to_chunked_reference_analysePaf:
+        #     output: "results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/assembly_alignment/{p_k_c}/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.analysepaf_stats.tsv"
+        #     input: ""
+        #     shell:
+        #         """
+        #         # AnalyzePaf
+        #         {input.analyzePaf_bin} \
+        #             --input {output.stitched_assembly}.paf \
+        #             --output {output.stitched_assembly}_analysepaf \
+        #             --pixelsPerMb 100 --minAlignmentQuality 1 --minAlignmentLength 0
+                
+        #         """
+
+        rule report_inconsistent_reads_in_assembly:
+            output:
+                inconsistent_reads_summary_tsv=touch("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/assembly_stats/{p_k_c}/inconsistent_reads_summary.tsv")
+            input:
+                script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/analysis_scripts/report_assembly_strand_mixup_stats.py",
+                shasta_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/ShastaRun_{p_k_c}/Assembly.fasta"
+            params:
+                journeys_csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/ShastaRun_{p_k_c}/Journeys.csv",
+                read_id_mapping="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/ShastaRun_{p_k_c}/OrientedReadsByComponent.csv"
+            log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/report_inconsistent_reads_in_assembly_{p_k_c}.log"
+            benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/report_inconsistent_reads_in_assembly_{p_k_c}.benchmark.txt"
+            resources:
+                mem_mb=5000,
+                cores=1,
+                slurm_partition="medium"
+            shell:
+                """
+                # if shasta_assembly is empty, then exit the rule without error
+                if [ ! -s {input.shasta_assembly} ]; then
+                    echo "Chunk's Shasta assembly is empty, skipping inconsistent reads report..." > {log}
+                else
+                    echo "finding inconsistent reads in assembly (with journeys into both + and - anchors) for assembly {wildcards.p_k_c}..." > {log}
+                    python {input.script} {params.journeys_csv} {params.read_id_mapping} -o {output.inconsistent_reads_summary_tsv} >> {log} 2>&1
+                fi
+                """
+    
+
+    if config["RUN_SHASTA2_PER_CHUNK"]["turn_on"]:
+        if config["RUN_SHASTA2_PER_CHUNK"]["intermediate_assembly_stage"]:
+            INTERMEDIATE_ASSEMBLY_STAGE = config["RUN_SHASTA2_PER_CHUNK"]["intermediate_assembly_stage"]
+        
+        ## Default anchors
+        if config["RUN_SHASTA2_PER_CHUNK"]["anchor_type"] == "default":
+            rule run_shasta2_assembly_default:
+                """Run Shasta2 assembly with default anchors"""
+                output: touch("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta2_default/ShastaRun/Assembly-Final.fasta")
+                input:
+                    shasta2_conf=config["SHASTA2"]["conf"],
+                    chunked_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/{sample_id}.subregion.fasta"
+                params:
+                    # Binary is in params (not input) so rebuilding shasta2 does
+                    # NOT trigger reruns of previously-successful chunks. Only
+                    # chunks whose Assembly-Final.fasta is missing pick it up.
+                    shasta2=config["SHASTA2"]["bin"],
+                    min_read_length=config["RUN_SHASTA2_PER_CHUNK"]["min_read_length"]
+                threads: 16
+                log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/run_shasta2_assembly_default.log"
+                benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/run_shasta2_assembly_default.benchmark.txt"
+                resources:
+                    mem_mb=200000,
+                    cores=16,
+                    slurm_partition="medium"
+                shell:
+                    """
+                    rm -rf results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/shasta2_default/ShastaRun
+
+                    {params.shasta2} --input {input.chunked_fasta} --config {input.shasta2_conf} --threads {threads} \
+                    --output results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/shasta2_default/ShastaRun \
+                    --min-read-length {params.min_read_length} \
+                    --memory-mode filesystem --memory-backing disk --keep-binary-data --write-intermediate-assembly-stages
+                    """
+            
+            rule align_shasta2_assembly_default_to_chunked_reference:
+                # touch() removed on paf/csv/stats_tsv: a partial rerun where
+                # minimap re-wrote the PAF but analyzePaf never re-ran would
+                # otherwise leave stale stats. Now, if the shell dies mid-way
+                # or is retried, missing outputs force a full rebuild. The
+                # empty-assembly skip branch touches all outputs explicitly.
+                output:
+                    paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta2_default_assembly_alignment/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.paf",
+                    csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta2_default_assembly_alignment/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.csv",
+                    stats_tsv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta2_default_assembly_alignment/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}_stats.tsv"
+                input:
+                    analyzePaf_bin=SHASTA2_ANALYZEPAF_BIN,
+                    hg002_reference_chunked="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v1_1_ref"],
+                    subregion_shasta_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta2_default/ShastaRun/Assembly-Final.fasta"
+                params:
+                    asm_preset=config["MINIMAP"]["asmPreset"]
+                benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/align_shasta2_assembly_default_to_chunked_reference_{asm_preset}.benchmark.txt"
+                log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/align_shasta2_assembly_default_to_chunked_reference_{asm_preset}.log"
+                priority: -10
+                container: "docker://mkolmogo/card_minimap2:2.23"
+                threads: 2
+                resources:
+                    mem_mb=50000,
+                    disk_mb=50000,
+                    cores=2,
+                    slurm_partition="short"
+                shell:
+                    """
+                    # Clean any stale outputs from an interrupted prior run so
+                    # analyzePaf never reads a partial PAF.
+                    rm -f {output.paf} {output.csv} {output.stats_tsv}
+
+                    if [ ! -s {input.subregion_shasta_assembly} ]; then
+                        echo "Chunk's Shasta2 assembly is empty, skipping alignment..." > {log}
+                        touch {output.paf} {output.csv} {output.stats_tsv}
+                    else
+                        minimap2 -t {threads} -I 20G -cx {params.asm_preset} -K 1M --eqx --cs {input.hg002_reference_chunked} {input.subregion_shasta_assembly} > {output.paf}
+                        {input.analyzePaf_bin} \
+                            --input {output.paf} \
+                                --output results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/shasta2_default_assembly_alignment/{wildcards.sample_id}_{wildcards.region_id}_ZOOMED_shasta_to_hg002_minimap_{wildcards.asm_preset} \
+                                --pixelsPerMb 100 --minAlignmentQuality 1 --minAlignmentLength 0 > {log} 2>&1
+                    fi
+                    """
+
+            rule run_lassen_on_shasta2_default_assembly_alignment:
+                """Run lassen on shasta2-default assembly's PAF."""
+                output:
+                    summary_csv=touch("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta2_default_assembly_alignment/lassen_{asm_preset}/Summary.csv"),
+                    summary_html=touch("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta2_default_assembly_alignment/lassen_{asm_preset}/Summary.html"),
+                    details_csv=touch("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta2_default_assembly_alignment/lassen_{asm_preset}/Details.csv")
+                input:
+                    lassen_bin=config["LASSEN"]["bin"],
+                    paf="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta2_default_assembly_alignment/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.paf",
+                    reference="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v1_1_ref"],
+                    assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta2_default/ShastaRun/Assembly-Final.fasta"
+                params:
+                    outdir="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta2_default_assembly_alignment/lassen_{asm_preset}"
+                benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/run_lassen_shasta2_default_{asm_preset}.benchmark.txt"
+                log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/run_lassen_shasta2_default_{asm_preset}.log"
+                priority: -10
+                threads: 1
+                resources:
+                    mem_mb=8000,
+                    cores=1,
+                    slurm_partition="short"
+                shell:
+                    """
+                    if [ ! -s {input.paf} ] || [ ! -s {input.assembly} ]; then
+                        echo "PAF or assembly is empty, skipping lassen..." > {log}
+                    else
+                        # lassen requires --output to NOT already exist (it creates it).
+                        rm -rf {params.outdir}
+                        mkdir -p $(dirname {params.outdir})
+                        {input.lassen_bin} \
+                            --assembly {input.assembly} \
+                            --reference {input.reference} \
+                            --paf {input.paf} \
+                            --output {params.outdir} > {log} 2>&1
+                    fi
+                    """
+
+            rule align_shasta2_assembly_default_to_chunked_reference_get_bam_bai:
+                output:
+                    bam="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta2_default_assembly_alignment/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.bam",
+                    bai="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta2_default_assembly_alignment/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.bai"
+                input:
+                    hg002_reference_chunked="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v1_1_ref"],
+                    subregion_shasta_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta2_default/ShastaRun/Assembly-Final.fasta"
+                benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/align_shasta2_assembly_default_to_chunked_reference_get_bam_bai_{asm_preset}.benchmark.txt"
+                log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/align_shasta2_assembly_default_to_chunked_reference_get_bam_bai_{asm_preset}.log"
+                priority: -10
+                threads: 2
+                resources:
+                    mem_mb=25000,
+                    disk_mb=25000,
+                    cores=2,
+                    slurm_partition="short"
+                shell:
+                    """
+                    # if subregion_shasta_assembly is empty, then exit the rule without error
+                    if [ ! -s {input.subregion_shasta_assembly} ]; then
+                        echo "Chunk's Shasta2 assembly is empty, skipping alignment..." > {log}
+                        touch {output.bam} {output.bai}
+                    else
+                        minimap2 -t {threads} -I 20G -ax {wildcards.asm_preset} -K 1M --eqx --cs {input.hg002_reference_chunked} {input.subregion_shasta_assembly} | \\
+                            samtools view -bS - | \\
+                            samtools sort -@ {threads} -o {output.bam} && \\
+                        samtools index {output.bam} {output.bai}
+                    fi
+                    """
+
+        ## External anchors with anchor length ANCHOR_LENGTH
+        if config["RUN_SHASTA2_PER_CHUNK"]["anchor_type"] == "external":
+            ANCHOR_LENGTH = get_anchor_length_from_vg_anchors_conf(anchors_conf=config["VG_ANCHORS"]["conf"])
+
+            # Extra shasta2 args + a readable, path-safe suffix built from them, so
+            # different args produce different result trees with no manual renaming.
+            # The suffix helper is SHARED with final_targets/raw.smk (the target list)
+            # so the rule outputs and the requested targets always agree.
+            #   ""                        -> shasta2_external_a{ANCHOR_LENGTH}
+            #   "--detangle-maxLogP 10"   -> shasta2_external_a{ANCHOR_LENGTH}_detangle-maxLogP_10
+            EXTRA_ARGS = str(config["RUN_SHASTA2_PER_CHUNK"].get("extra_args", "") or "").strip()
+            PSUF = shasta2_external_suffix(config)                   # "" or "_<token>"
+            EXT  = f"shasta2_external_a{ANCHOR_LENGTH}_mac{MIN_ANCHOR_COVERAGE}{PSUF}"        # results-dir prefix (unsuffixed when empty)
 
 
-    rule report_inconsistent_reads_in_assembly:
-        output:
-            inconsistent_reads_summary_tsv=touch("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/assembly_stats/{p_k_c}/inconsistent_reads_summary.tsv")
-        input:
-            script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/analysis_scripts/report_assembly_strand_mixup_stats.py",
-            shasta_assembly="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/ShastaRun_{p_k_c}/Assembly.fasta"
-        params:
-            journeys_csv="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/ShastaRun_{p_k_c}/Journeys.csv",
-            read_id_mapping="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/ShastaRun_{p_k_c}/OrientedReadsByComponent.csv"
-        log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/report_inconsistent_reads_in_assembly_{p_k_c}.log"
-        benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/report_inconsistent_reads_in_assembly_{p_k_c}.benchmark.txt"
-        resources:
-            mem_mb=5000,
-            cores=1,
-            slurm_partition="medium"
-        shell:
-            """
-            # if shasta_assembly is empty, then exit the rule without error
-            if [ ! -s {input.shasta_assembly} ]; then
-                echo "Chunk's Shasta assembly is empty, skipping inconsistent reads report..." > {log}
-            else
-                echo "finding inconsistent reads in assembly (with journeys into both + and - anchors) for assembly {wildcards.p_k_c}..." > {log}
-                python {input.script} {params.journeys_csv} {params.read_id_mapping} -o {output.inconsistent_reads_summary_tsv} >> {log} 2>&1
-            fi
-            """
+            rule generate_anchors_from_json_csv_for_shasta2:
+                """Generate AnchorsFromJson.csv for Shasta2.
+
+                For each anchor in the (snapshotted) anchors_{ANCHOR_LENGTH}/subgraph.anchors.json.extended.jsonl,
+                emit one CSV row:   <anchor_path>,<i>+,<i>-
+                where i is the sequential 0-indexed position of the anchor in the input JSON.
+
+                Example:   >78890606>78890609,5+,5-
+                """
+                output:
+                    csv=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}/AnchorsFromJson.csv"
+                input:
+                    pga_anchors_of_length_ANCHOR_LENGTH=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/anchors_{ANCHOR_LENGTH}_mac{MIN_ANCHOR_COVERAGE}/subgraph.anchors.json.extended.jsonl"
+                params:
+                    anchor_length=ANCHOR_LENGTH
+                log: f"logs/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/generate_anchors_from_json_csv_a{ANCHOR_LENGTH}_mac{MIN_ANCHOR_COVERAGE}.log"
+                resources:
+                    cores=1, mem_mb=8000, disk_mb=4000, slurm_partition="short"
+                run:
+                    import json, os, sys
+                    src = input.pga_anchors_of_length_ANCHOR_LENGTH
+                    dst = output.csv
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    with open(src) as fin:
+                        data = json.load(fin)
+                    # Each record is [anchor_path_str, [reads...]]; tolerate a bare string too.
+                    n = 0
+                    with open(dst, "w") as fout:
+                        for i, rec in enumerate(data):
+                            anchor_path = rec[0] if isinstance(rec, (list, tuple)) else rec
+                            fout.write(f"{anchor_path},{i}+,{i}-\n")
+                            n += 1
+                    with open(log[0], "w") as flog:
+                        flog.write(f"wrote {n} anchor rows to {dst}\n")
+
+            
+
+            rule run_shasta2_assembly_external:
+                """Run Shasta2 assembly with external anchors"""
+                output:
+                    assembly=touch(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}/ShastaRun/Assembly-Final.fasta"),
+                    assembly_details=touch(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}/ShastaRun/AssemblyDetails-Final.csv"),
+                input:
+                    shasta2_conf=config["SHASTA2"]["conf"],
+                    external_anchors=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/anchors_{ANCHOR_LENGTH}_mac{MIN_ANCHOR_COVERAGE}_shasta2/pga_anchors_for_shasta2-Names.data",
+                    chunked_fasta="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta/{sample_id}.subregion.fasta"
+                params:
+                    # Binary is in params (not input) so rebuilding shasta2 does
+                    # NOT trigger reruns of previously-successful chunks. Only
+                    # chunks whose Assembly-Final.fasta is missing pick it up.
+                    shasta2=config["SHASTA2"]["bin"],
+                    min_read_length=config["RUN_SHASTA2_PER_CHUNK"]["min_read_length"],
+                    anchor_length=ANCHOR_LENGTH,
+                    min_anchor_coverage=MIN_ANCHOR_COVERAGE,
+                    external_anchors_prefix=lambda wildcards, input: str(input.external_anchors).removesuffix("-Names.data"),
+                    extra_args=EXTRA_ARGS,
+                threads: 16
+                log: f"logs/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/run_shasta2_assembly_external_a{ANCHOR_LENGTH}_mac{MIN_ANCHOR_COVERAGE}{PSUF}.log"
+                benchmark: f"benchmarks/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/run_shasta2_assembly_external_a{ANCHOR_LENGTH}_mac{MIN_ANCHOR_COVERAGE}{PSUF}.benchmark.txt"
+                resources:
+                    mem_mb=200000,
+                    cores=16,
+                    slurm_partition="medium"
+                shell:
+                    r"""
+                    set -uo pipefail
+
+                    # Final destination on ceph (/private/groups) that Snakemake tracks.
+                    asm_dir=$(dirname {output.assembly})
+                    rm -rf "$asm_dir"
+
+                    # Run Shasta2 on the compute node's LOCAL disk, not ceph.
+                    # With --memory-backing disk, Shasta2 mmaps its Data/ files and
+                    # writes by touching pages; when those live on ceph, an unflushable
+                    # dirty page raises SIGBUS ("Bus error"). Keeping the mmap'd Data/
+                    # on local /data/tmp avoids that; results are copied back afterward
+                    # with a plain cp (normal writes, no mmap -> safe on ceph).
+                    scratch_base="${{TMPDIR:-/data/tmp}}"
+                    local_run="$scratch_base/shasta2_ext_{wildcards.sample_id}_{wildcards.region_id}_{wildcards.chunk_id}_k{wildcards.k}{wildcards.ds}_a{params.anchor_length}_mac{params.min_anchor_coverage}_${{SLURM_JOB_ID:-$$}}"
+                    rm -rf "$local_run"
+                    trap 'rm -rf "$local_run"' EXIT
+                    mkdir -p "$local_run"
+
+                    status=0
+                    {params.shasta2} --input {input.chunked_fasta} --config {input.shasta2_conf} --threads {threads} \
+                    --external-anchors-name {params.external_anchors_prefix} \
+                    --k 0 --min-read-length {params.min_read_length} --write-assembly-details \
+                    {params.extra_args} \
+                    --memory-mode filesystem --memory-backing disk --keep-binary-data --write-intermediate-assembly-stages \
+                    --output "$local_run/ShastaRun" > {log} 2>&1 || status=$?
+
+                    # Copy results back to ceph even on failure, so partial stages /
+                    # binary Data/ remain available for debugging. Preserve Shasta2's
+                    # exit code so Snakemake still sees a failed job as failed.
+                    if [ -d "$local_run/ShastaRun" ]; then
+                        mkdir -p "$asm_dir"
+                        cp -a "$local_run/ShastaRun/." "$asm_dir/"
+                    fi
+
+                    # Record the exact extra args that produced this output dir.
+                    ext_dir=$(dirname "$asm_dir")
+                    mkdir -p "$ext_dir"
+                    printf '%s\n' "{params.extra_args}" > "$ext_dir/params.txt"
+
+                    exit $status
+                    """
+
+# --detangle-minLogPDelta 100 --detangle-maxLogP 10
+
+            rule align_shasta2_assembly_external_to_chunked_reference:
+                # touch() removed so partial reruns can't leave stale stats.
+                output:
+                    paf=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf",
+                    csv=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.csv",
+                    stats_tsv=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}_stats.tsv"
+                input:
+                    analyzePaf_bin=SHASTA2_ANALYZEPAF_BIN,
+                    hg002_reference_chunked="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v1_1_ref"],
+                    subregion_shasta_assembly=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}/ShastaRun/Assembly-Final.fasta"
+                params:
+                    asm_preset=config["MINIMAP"]["asmPreset"]
+                benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/align_shasta2_assembly_external_to_chunked_reference_{asm_preset}.benchmark.txt"
+                log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/align_shasta2_assembly_external_to_chunked_reference_{asm_preset}.log"
+                priority: -10
+                container: "docker://mkolmogo/card_minimap2:2.23"
+                threads: 2
+                resources:
+                    mem_mb=25000,
+                    disk_mb=25000,
+                    cores=2,
+                    slurm_partition="short"
+                shell:
+                    """
+                    # Clean any stale outputs from an interrupted prior run so
+                    # analyzePaf never reads a partial PAF.
+                    rm -f {output.paf} {output.csv} {output.stats_tsv}
+
+                    if [ ! -s {input.subregion_shasta_assembly} ]; then
+                        echo "Chunk's Shasta2 assembly is empty, skipping alignment..." > {log}
+                        touch {output.paf} {output.csv} {output.stats_tsv}
+                    else
+                        minimap2 -t {threads} -I 20G -cx {params.asm_preset} -K 1M --eqx --cs {input.hg002_reference_chunked} {input.subregion_shasta_assembly} > {output.paf}
+                        {input.analyzePaf_bin} \
+                            --input {output.paf} \
+                                --output results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/{EXT}_assembly_alignment/{wildcards.sample_id}_{wildcards.region_id}_ZOOMED_shasta_to_hg002_minimap_{wildcards.asm_preset} \
+                                --pixelsPerMb 100 --minAlignmentQuality 1 --minAlignmentLength 0 > {log} 2>&1
+                    fi
+                    """
+
+            rule run_lassen_on_shasta2_external_assembly_alignment:
+                """Run lassen on shasta2-external (PGA-anchored) assembly's PAF."""
+                output:
+                    summary_csv=touch(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment/lassen_{{asm_preset}}/Summary.csv"),
+                    summary_html=touch(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment/lassen_{{asm_preset}}/Summary.html"),
+                    details_csv=touch(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment/lassen_{{asm_preset}}/Details.csv")
+                input:
+                    lassen_bin=config["LASSEN"]["bin"],
+                    paf=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf",
+                    reference="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v1_1_ref"],
+                    assembly=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}/ShastaRun/Assembly-Final.fasta"
+                params:
+                    outdir=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment/lassen_{{asm_preset}}"
+                benchmark: f"benchmarks/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/run_lassen_{EXT}_{{asm_preset}}.benchmark.txt"
+                log: f"logs/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/run_lassen_{EXT}_{{asm_preset}}.log"
+                priority: -10
+                threads: 1
+                resources:
+                    mem_mb=8000,
+                    cores=1,
+                    slurm_partition="short"
+                shell:
+                    """
+                    if [ ! -s {input.paf} ] || [ ! -s {input.assembly} ]; then
+                        echo "PAF or assembly is empty, skipping lassen..." > {log}
+                    else
+                        # lassen requires --output to NOT already exist (it creates it).
+                        rm -rf {params.outdir}
+                        mkdir -p $(dirname {params.outdir})
+                        {input.lassen_bin} \
+                            --assembly {input.assembly} \
+                            --reference {input.reference} \
+                            --paf {input.paf} \
+                            --output {params.outdir} > {log} 2>&1
+                    fi
+                    """
+
+            rule anchors_to_hg002_ref_for_shasta2_external:
+                """Project shasta2-external anchors onto HG002 v1.1 coordinates.
+
+                Each step row in AssemblyDetails-Final.csv contributes TWO anchor instances
+                (anchorA at [seq_begin, seq_begin+anchor_length); anchorB at the trailing
+                anchor_length bp of [seq_begin, seq_end)). The script projects each instance's
+                contig offset through the shasta2->HG002 PAF CIGAR. Outputs go under the
+                external assembly dir's anchor_annotations/ folder so they sit next
+                to ShastaRun/ for easy IGV loading.
+                """
+                output:
+                    tsv=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}/anchor_annotations/all_anchors_{{asm_preset}}.tsv",
+                    bed=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}/anchor_annotations/all_anchors_{{asm_preset}}.bed",
+                    sorted_bed=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}/anchor_annotations/all_anchors_{{asm_preset}}.sorted.bed",
+                input:
+                    script="workflow/scripts/anchors_to_ref_bed_for_shasta2.py",
+                    assembly_details=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}/ShastaRun/AssemblyDetails-Final.csv",
+                    paf=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf",
+                    anchors_from_json=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}/AnchorsFromJson.csv",
+                params:
+                    # External anchors (a0, shasta2 --k 0) are variable-length and
+                    # defined by vg paths, so there is no fixed anchor width. Represent
+                    # each anchor as a 1 bp POINT marker at its boundary position.
+                    # (max(1, ...) keeps the fixed-k case working if ANCHOR_LENGTH > 0.)
+                    anchor_length=max(1, ANCHOR_LENGTH),
+                    chunk_id=lambda wc: wc.chunk_id,
+                benchmark: f"benchmarks/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/anchors_to_hg002_ref_{EXT}_{{asm_preset}}.benchmark.txt"
+                log: f"logs/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/anchors_to_hg002_ref_{EXT}_{{asm_preset}}.log"
+                priority: -10
+                threads: 1
+                resources:
+                    mem_mb=8000,
+                    cores=1,
+                    slurm_partition="short"
+                shell:
+                    """
+                    if [ ! -s {input.assembly_details} ] || [ ! -s {input.paf} ]; then
+                        echo "AssemblyDetails-Final.csv or PAF is empty, skipping anchor projection..." > {log}
+                        : > {output.tsv}
+                        : > {output.bed}
+                        : > {output.sorted_bed}
+                    else
+                        # snarl-path mapping is optional; pass only if it actually exists.
+                        afj_arg=""
+                        if [ -s {input.anchors_from_json} ]; then
+                            afj_arg="--anchors-from-json {input.anchors_from_json}"
+                        fi
+                        python3 {input.script} \
+                            --assembly-details {input.assembly_details} \
+                            --paf {input.paf} \
+                            --anchor-length {params.anchor_length} \
+                            --chunk-id {params.chunk_id} \
+                            $afj_arg \
+                            --out-tsv {output.tsv} \
+                            --out-bed {output.bed} > {log} 2>&1
+
+                        # Sorted BED with track header for IGV.
+                        head -1 {output.bed} > {output.sorted_bed}
+                        tail -n +2 {output.bed} | sort -k1,1 -k2,2n >> {output.sorted_bed}
+                    fi
+                    """
+
+            rule align_shasta2_assembly_external_to_chunked_reference_get_bam_bai:
+                output:
+                    bam=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.bam",
+                    bai=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.bai"
+                input:
+                    hg002_reference_chunked="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v1_1_ref"],
+                    subregion_shasta_assembly=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}/ShastaRun/Assembly-Final.fasta"
+                benchmark: "benchmarks/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/align_shasta2_assembly_external_to_chunked_reference_get_bam_bai_{asm_preset}.benchmark.txt"
+                log: "logs/{sample_id}/hs-{k}{ds}/{region_id}/{chunk_id}/align_shasta2_assembly_external_to_chunked_reference_get_bam_bai_{asm_preset}.log"
+                priority: -10
+                threads: 2
+                resources:
+                    mem_mb=25000,
+                    disk_mb=25000,
+                    cores=2,
+                    slurm_partition="short"
+                shell:
+                    """
+                    # if subregion_shasta_assembly is empty, then exit the rule without error
+                    if [ ! -s {input.subregion_shasta_assembly} ]; then
+                        echo "Chunk's Shasta2 PGA assembly is empty, skipping alignment..." > {log}
+                        touch {output.bam} {output.bai}
+                    else
+                        minimap2 -t {threads} -I 20G -ax {wildcards.asm_preset} -K 1M --eqx --cs {input.hg002_reference_chunked} {input.subregion_shasta_assembly} | \\
+                            samtools view -bS - | \\
+                            samtools sort -@ {threads} -o {output.bam} && \\
+                        samtools index {output.bam} {output.bai}
+                    fi
+                    """
+
+            
+            ## Clip censats from PAF
+            rule clip_censats_from_shasta2_external_paf:
+                output:
+                    censat_clipped_paf=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf_censat_clipped.paf"
+                input:
+                    script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/clip_censats_from_paf.py",
+                    shasta2_external_paf=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf",
+                    censat_bed=config["HG002v1_1_censat_bed"]
+                params:
+                    skip_chroms=f"--skip-chrs {','.join(SKIP_CHROMOSOMES)}" if SKIP_CHROMOSOMES else ""
+                benchmark: f"benchmarks/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/clip_censats_from_shasta2_external_paf_{EXT}_{{asm_preset}}.benchmark.txt"
+                log: f"logs/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/clip_censats_from_shasta2_external_paf_{EXT}_{{asm_preset}}.log"
+                resources:
+                    mem_mb=1000,
+                    cores=1,
+                    slurm_partition="short"
+                shell:
+                    """
+                    python {input.script} {input.shasta2_external_paf} {input.censat_bed} -o {output.censat_clipped_paf} {params.skip_chroms} > {log} 2>&1
+                    """
+            rule get_censat_clipped_shasta2_external_paf_analysepaf_stats:
+                output:
+                    censat_clipped_shasta2_external_paf_analysepaf_stats=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf_censat_clipped.paf_analysepaf_stats.tsv"
+                input:
+                    censat_clipped_shasta2_external_paf=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf_censat_clipped.paf"
+                benchmark: f"benchmarks/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/get_censat_clipped_shasta2_external_paf_analysepaf_stats_{EXT}_{{asm_preset}}.benchmark.txt"
+                log: f"logs/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/get_censat_clipped_shasta2_external_paf_analysepaf_stats_{EXT}_{{asm_preset}}.log"
+                resources:
+                    mem_mb=1000,
+                    cores=1,
+                    slurm_partition="short"
+                shell:
+                    """
+                    # analysePaf
+                    /private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/analysePaf/build/analyzePaf \
+                        --input {input.censat_clipped_shasta2_external_paf} \
+                        --output {input.censat_clipped_shasta2_external_paf}_analysepaf \
+                        --pixelsPerMb 10 --minAlignmentQuality 1 --minAlignmentLength 0
+                    """
+
+
+            ## Materialize intermediate-stage assembly sequence from kept ShastaRun binary data.
+            if config["RUN_SHASTA2_PER_CHUNK"]["intermediate_assembly_stage"]:
+
+                rule generate_shasta2_intermediate_assembly_stage:
+                    output:
+                        stage_fasta=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}/ShastaRun/Assembly-{INTERMEDIATE_ASSEMBLY_STAGE}-Assembled.fasta"
+                    input:
+                        shasta_final=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}/ShastaRun/Assembly-Final.fasta"
+                    params:
+                        stage=INTERMEDIATE_ASSEMBLY_STAGE,
+                        shasta_run_dir=lambda wildcards, input: os.path.dirname(input.shasta_final),
+                    container: SHASTA2_CONTAINER
+                    benchmark: f"benchmarks/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/generate_shasta2_intermediate_assembly_stage_{INTERMEDIATE_ASSEMBLY_STAGE}.benchmark.txt"
+                    log: f"logs/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/generate_shasta2_intermediate_assembly_stage_{INTERMEDIATE_ASSEMBLY_STAGE}.log"
+                    resources:
+                        mem_mb=32000,
+                        disk_mb=32000,
+                        cores=2,
+                        slurm_partition="medium"
+                    shell:
+                        r"""
+                        set -euo pipefail
+
+                        if [ ! -s {input.shasta_final} ]; then
+                            echo "Shasta2 final assembly is empty, skipping intermediate stage assembly..." > {log}
+                            : > {output.stage_fasta}
+                            exit 0
+                        fi
+
+                        # Scope `cd` to a subshell so the rule's {log} (a
+                        # path relative to Snakemake's cwd) and the final
+                        # test path keep working.
+                        if [ -s {params.shasta_run_dir}/Assembly-{params.stage}-Assembled.fasta ]; then
+                            echo "Assembly-{params.stage}-Assembled.fasta already exists; skipping Assemble.py." > {log}
+                        else
+                            ( cd {params.shasta_run_dir} && python3 /workspace/Assemble.py {params.stage} ) > {log} 2>&1
+                        fi
+
+                        test -s {params.shasta_run_dir}/Assembly-{params.stage}-Assembled.fasta
+                        """
+
+                rule align_shasta2_intermediate_assembly_to_chunked_reference:
+                    # touch() removed so partial reruns can't leave stale stats.
+                    output:
+                        paf=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment_{INTERMEDIATE_ASSEMBLY_STAGE}/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf",
+                        csv=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment_{INTERMEDIATE_ASSEMBLY_STAGE}/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.csv",
+                        stats_tsv=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment_{INTERMEDIATE_ASSEMBLY_STAGE}/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}_stats.tsv"
+                    input:
+                        analyzePaf_bin=SHASTA2_ANALYZEPAF_BIN,
+                        hg002_reference_chunked="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v1_1_ref"],
+                        subregion_shasta_assembly=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}/ShastaRun/Assembly-{INTERMEDIATE_ASSEMBLY_STAGE}-Assembled.fasta"
+                    params:
+                        asm_preset=config["MINIMAP"]["asmPreset"]
+                    benchmark: f"benchmarks/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/align_shasta2_intermediate_assembly_to_chunked_reference_{{asm_preset}}_{INTERMEDIATE_ASSEMBLY_STAGE}.benchmark.txt"
+                    log: f"logs/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/align_shasta2_intermediate_assembly_to_chunked_reference_{{asm_preset}}_{INTERMEDIATE_ASSEMBLY_STAGE}.log"
+                    priority: -10
+                    container: "docker://mkolmogo/card_minimap2:2.23"
+                    threads: 2
+                    resources:
+                        mem_mb=25000,
+                        disk_mb=25000,
+                        cores=2,
+                        slurm_partition="short"
+                    shell:
+                        """
+                        # Clean any stale outputs from an interrupted prior run so
+                        # analyzePaf never reads a partial PAF.
+                        rm -f {output.paf} {output.csv} {output.stats_tsv}
+
+                        if [ ! -s {input.subregion_shasta_assembly} ]; then
+                            echo "Chunk's Shasta2 assembly is empty, skipping alignment..." > {log}
+                            touch {output.paf} {output.csv} {output.stats_tsv}
+                        else
+                            minimap2 -t {threads} -I 20G -cx {params.asm_preset} -K 1M --eqx --cs {input.hg002_reference_chunked} {input.subregion_shasta_assembly} > {output.paf}
+                            {input.analyzePaf_bin} \
+                                --input {output.paf} \
+                                    --output results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/{wildcards.chunk_id}/{EXT}_assembly_alignment_{INTERMEDIATE_ASSEMBLY_STAGE}/{wildcards.sample_id}_{wildcards.region_id}_ZOOMED_shasta_to_hg002_minimap_{wildcards.asm_preset} \
+                                    --pixelsPerMb 100 --minAlignmentQuality 1 --minAlignmentLength 0 > {log} 2>&1
+                        fi
+                        """
+
+                rule align_shasta2_intermediate_assembly_to_chunked_reference_get_bam_bai:
+                    output:
+                        bam=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment_{INTERMEDIATE_ASSEMBLY_STAGE}/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.bam",
+                        bai=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment_{INTERMEDIATE_ASSEMBLY_STAGE}/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.bai"
+                    input:
+                        hg002_reference_chunked="results_hs/hs-{k}{ds}/{sample_id}/{region_id}/assembly_alignment/hg002.chunked.fasta" if config.get("RUN_REGIONAL_MODE") else config["HG002v1_1_ref"],
+                        subregion_shasta_assembly=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}/ShastaRun/Assembly-{INTERMEDIATE_ASSEMBLY_STAGE}-Assembled.fasta"
+                    benchmark: f"benchmarks/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/align_shasta2_intermediate_assembly_to_chunked_reference_{{asm_preset}}_{INTERMEDIATE_ASSEMBLY_STAGE}_get_bam_bai.benchmark.txt"
+                    log: f"logs/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/align_shasta2_intermediate_assembly_to_chunked_reference_{{asm_preset}}_{INTERMEDIATE_ASSEMBLY_STAGE}_get_bam_bai.log"
+                    priority: -10
+                    threads: 2
+                    resources:
+                        mem_mb=25000,
+                        disk_mb=25000,
+                        cores=2,
+                        slurm_partition="short"
+                    shell:
+                        """
+                        # if subregion_shasta_assembly is empty, then exit the rule without error
+                        if [ ! -s {input.subregion_shasta_assembly} ]; then
+                            echo "Chunk's Shasta2 assembly is empty, skipping alignment..." > {log}
+                            touch {output.bam} {output.bai}
+                        else
+                            minimap2 -t {threads} -I 20G -ax {wildcards.asm_preset} -K 1M --eqx --cs {input.hg002_reference_chunked} {input.subregion_shasta_assembly} | \\
+                                samtools view -bS - | \\
+                                samtools sort -@ {threads} -o {output.bam} && \\
+                            samtools index {output.bam} {output.bai}
+                        fi
+                        """
+
+                ## Clip censats from PAF
+                rule clip_censats_from_shasta2_intermediate_assembly:
+                    output:
+                        censat_clipped_paf=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment_{INTERMEDIATE_ASSEMBLY_STAGE}/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf_censat_clipped.paf"
+                    input:
+                        script="/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/clip_censats_from_paf.py",
+                        shasta2_intermediate_assembly_paf=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment_{INTERMEDIATE_ASSEMBLY_STAGE}/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf",
+                        censat_bed=config["HG002v1_1_censat_bed"]
+                    params:
+                        skip_chroms=f"--skip-chrs {','.join(SKIP_CHROMOSOMES)}" if SKIP_CHROMOSOMES else ""
+                    benchmark: f"benchmarks/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/clip_censats_from_shasta2_intermediate_assembly_a{ANCHOR_LENGTH}_{INTERMEDIATE_ASSEMBLY_STAGE}_{{asm_preset}}.benchmark.txt"
+                    log: f"logs/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/clip_censats_from_shasta2_intermediate_assembly_a{ANCHOR_LENGTH}_{INTERMEDIATE_ASSEMBLY_STAGE}_{{asm_preset}}.log"
+                    resources:
+                        mem_mb=1000,
+                        cores=1,
+                        slurm_partition="short"
+                    shell:
+                        """
+                        python {input.script} {input.shasta2_intermediate_assembly_paf} {input.censat_bed} -o {output.censat_clipped_paf} {params.skip_chroms} > {log} 2>&1
+                        """
+                rule get_censat_clipped_shasta2_intermediate_assembly_analysepaf_stats:
+                    output:
+                        censat_clipped_shasta2_intermediate_assembly_analysepaf_stats=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment_{INTERMEDIATE_ASSEMBLY_STAGE}/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf_censat_clipped.paf_analysepaf_stats.tsv"
+                    input:
+                        censat_clipped_shasta2_intermediate_assembly_paf=f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/{EXT}_assembly_alignment_{INTERMEDIATE_ASSEMBLY_STAGE}/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf_censat_clipped.paf"
+                    benchmark: f"benchmarks/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/get_censat_clipped_shasta2_intermediate_assembly_a{ANCHOR_LENGTH}_{INTERMEDIATE_ASSEMBLY_STAGE}_{{asm_preset}}.benchmark.txt"
+                    log: f"logs/{{sample_id}}/hs-{{k}}{{ds}}/{{region_id}}/{{chunk_id}}/get_censat_clipped_shasta2_intermediate_assembly_a{ANCHOR_LENGTH}_{INTERMEDIATE_ASSEMBLY_STAGE}_{{asm_preset}}.log"
+                    resources:
+                        mem_mb=1000,
+                        cores=1,
+                        slurm_partition="short"
+                    shell:
+                        """
+                        # analysePaf
+                        /private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/workflow/scripts/qc_scripts/analysePaf/build/analyzePaf \
+                            --input {input.censat_clipped_shasta2_intermediate_assembly_paf} \
+                            --output {input.censat_clipped_shasta2_intermediate_assembly_paf}_analysepaf \
+                            --pixelsPerMb 50 --minAlignmentQuality 1 --minAlignmentLength 0
+                        """
+
+
 
 ########## NOT FOR CHUNKS OR CHROMOSOME MODE ##########
 # Only define this rule when RUN_REGIONAL_MODE is True and CHUNKS is not provided
