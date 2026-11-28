@@ -33,6 +33,23 @@ vg call now does what the RBH step did, so the step and everything that served i
 - The quality filter reads the converted (or VNTR-pruned) anchors directly. Its command is otherwise unchanged.
 - abPOA is no longer used.
 
+### Pin offsets moved in the vg call step
+
+vg call (8d3cc33ef) writes each pin as the index of the base before it, while shasta2 places anchors at junctions.
+Until vg call writes junctions itself, the vg call step now runs `scripts/fix_pin_offsets.py --drop-collisions` on
+every call it makes, with read lengths from `vg_call.full_reads_fasta`'s `.fai`. This replaces the manual step
+between the call and the rest of the workflow.
+
+- It runs only when vg call runs, so calls made before, or made elsewhere and placed in `<vgcall_dir>` (as PGA cov
+  10's was, fixed by hand), are not shifted twice.
+- `fix_pin_offsets: false` on an anchor set skips it, for a vg build that writes junctions itself.
+- `scripts/fix_pin_offsets.py` reads and writes plain or gzipped TSV. On the first 4.2 million lines of PGA cov 10's
+  call its output is identical to the hand-fixed TSV used in production.
+- The whole-genome call's job takes about 30 minutes longer (25 GB for the fix), so the example's
+  `wholegenome_runtime` is now 180 minutes.
+- `submit_workflow.sh` runs Snakemake with `--rerun-triggers mtime`, as our own launchers do: an edit to the
+  workflow no longer reruns finished jobs whose command changed (with Snakemake's default it would redo vg calls).
+
 ## 2026-11-27: the vg call workflow on master
 
 The workflow that builds anchors with `vg call` replaces the vg-anchors workflow on `master`. The vg-anchors workflow

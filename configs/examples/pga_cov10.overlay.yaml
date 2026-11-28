@@ -8,10 +8,10 @@
 #     GAF
 #   - all reads as one FASTA (each chromosome's reads are the ones its anchors name)
 #
-# The anchors: one whole-genome vg call (rule vg_call_wholegenome writes <vgcall_dir>/<set>/wholegenome/anchors.tsv).
-# Before the workflow goes on, move its pin offsets to junctions with scripts/fix_pin_offsets.py --drop-collisions
-# (docs/DETAILS.md, "Pin offsets"). For PGA cov 10 the call was made in the benchmarking workflow with the same vg
-# build and arguments (plus --mosaic-out, which the assembly does not use), pin-fixed, and placed there.
+# The anchors: one whole-genome vg call. Rule vg_call_wholegenome writes <vgcall_dir>/<set>/wholegenome/anchors.tsv
+# with its pin offsets moved to junctions (docs/DETAILS.md, "Pin offsets"). For PGA cov 10 the call was made in the
+# benchmarking workflow with the same vg build and arguments (plus --mosaic-out, which the assembly does not use),
+# its pins moved the same way, and placed there.
 #
 # Everything after the call (split, reads, conversion, VNTR pruning, filters, shasta2) renders exactly the commands
 # of the PGA cov 10 run, and the coverage filter keeps exactly its anchors on all 22 chromosomes.
@@ -33,7 +33,7 @@ vg_call:
   graph_vg_commit:  8d3cc33ef
   wholegenome_threads: 64
   wholegenome_mem_mb:  240000
-  wholegenome_runtime: 120
+  wholegenome_runtime: 180   # vg call 41 min, then about 30 min to move the pins
 
 # One whole-genome vg call, split per chromosome.
 anchor_sets:

@@ -8,7 +8,7 @@
 #
 # config.yaml is read first and the overlays are layered on it in the order given, e.g.
 #   sbatch submit_workflow.sh configs/my_run.overlay.yaml
-# TARGETS="<file> ..." builds only those files (default: rule all), e.g. the whole-genome vg call alone:
+# TARGETS="<file> ..." builds only those files (default: rule all), e.g. the whole-genome vg call (pins fixed) alone:
 #   TARGETS=results/vgcall/<set>/wholegenome/anchors.tsv sbatch submit_workflow.sh configs/my_run.overlay.yaml
 #
 # The controller needs little CPU or memory, but it must stay alive until the last job ends (a whole-genome run
@@ -42,6 +42,10 @@ for a in "$@"; do
 done
 # --configfile takes every argument after it, so it goes last on each command line below, after the targets.
 CFG=(--configfile config.yaml "${OVERLAYS[@]}")
+# --rerun-triggers mtime: a job reruns only when an input is newer than its outputs. Snakemake's default also reruns a
+# job whose command or parameters changed since it ran, so an edit to the workflow would redo finished vg calls and
+# assemblies; to redo a step on purpose, delete its outputs.
+TRIG=(--rerun-triggers mtime)
 read -r -a TGT <<< "${TARGETS:-}"
 
 # run_name for the log banner: the last file that sets it wins, as in Snakemake.
@@ -57,7 +61,7 @@ echo "[$(date +%T)] snakemake $(snakemake --version)"
 dry=logs/slurm_controller/dryrun_${SLURM_JOB_ID:-manual_$$}.log
 # --rerun-incomplete as in the real run: a job killed mid-write leaves outputs marked incomplete, which the real
 # run redoes but a plain dry run refuses.
-if ! snakemake "${TGT[@]}" --dry-run --rerun-incomplete "${CFG[@]}" > "$dry" 2>&1; then
+if ! snakemake "${TGT[@]}" --dry-run --rerun-incomplete "${TRIG[@]}" "${CFG[@]}" > "$dry" 2>&1; then
     echo "FATAL: dry run failed, see $dry" >&2
     tail -40 "$dry" >&2
     exit 1
@@ -79,6 +83,7 @@ snakemake "${TGT[@]}" \
     -j 20 \
     --cluster 'sbatch -p {resources.slurm_partition} -c {threads} --mem {resources.mem_mb} -t {resources.runtime} -o logs/slurm/%x_%j.out -J pga_{rule}' \
     --latency-wait 60 \
+    "${TRIG[@]}" \
     "${CFG[@]}"
 status=$?
 echo "[$(date +%T)] snakemake exited $status"

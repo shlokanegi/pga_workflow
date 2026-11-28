@@ -17,8 +17,7 @@ It is developed on HG002, so each assembly is also aligned to the HG002 Q100 v1.
 ```
  ONT reads ─► haplotype-sampled graph ─► Giraffe alignments (sorted GAF)      made beforehand (docs/DETAILS.md)
                                               │
- 1  vg call --read-likelihood --anchors-out                                   one whole-genome job
- ·  pin offsets moved to junctions (scripts/fix_pin_offsets.py)               a manual step, see Quick start
+ 1  vg call --read-likelihood --anchors-out, pin offsets moved to junctions   one whole-genome job
  2  split per chromosome; each chromosome's reads are the reads its anchors name
  3  anchors TSV ─► anchors JSON
  4  VNTR pruning              drop anchors that reads place inconsistently in long VNTRs and repeat arrays
@@ -60,8 +59,8 @@ current PGA assemblies; [CHANGELOG.md](CHANGELOG.md) lists every tool version wi
 - Reference data: the HG002 Q100 v1.1 assembly and its cenSat annotation (scoring); the CHM13 v2.0 cenSat
   annotation and the GIAB v3.6 CHM13 genome stratifications (VNTR pruning).
 
-Memory: the whole-genome vg call peaks at 158 GB (41 min on 64 threads); per chromosome, shasta2 stays under 30 GB
-and VNTR detection under 80 GB.
+Memory: the whole-genome vg call peaks at 158 GB (41 min on 64 threads, then about 30 min to move its pins); per
+chromosome, shasta2 stays under 30 GB and VNTR detection under 80 GB.
 
 ## Quick start
 
@@ -72,26 +71,11 @@ cp configs/examples/pga_cov10.overlay.yaml configs/my_run.overlay.yaml    # your
 scripts/build_vg.sh 8d3cc33ef                                             # into config.yaml's vg_call.builds
 mkdir -p logs/slurm_controller
 bash submit_workflow.sh --check configs/my_run.overlay.yaml               # dry run: prints the job count
+sbatch submit_workflow.sh configs/my_run.overlay.yaml                     # the run
 ```
 
-The anchors need one manual step between the vg call and the rest of the workflow. vg call writes each pin as the
-base before it, and shasta2 places anchors at the junction between bases, so the offsets are shifted first
-([docs/DETAILS.md](docs/DETAILS.md#pin-offsets)):
-
-```bash
-# 1. the whole-genome vg call alone
-TARGETS=results/vgcall_pga_cov10/bmwg_v8d3cc33ef_minq10/wholegenome/anchors.tsv \
-    sbatch submit_workflow.sh configs/my_run.overlay.yaml
-
-# 2. move the pins to junctions (reads.fasta is vg_call.full_reads_fasta; samtools faidx it if it has no .fai)
-W=results/vgcall_pga_cov10/bmwg_v8d3cc33ef_minq10/wholegenome
-gzip -c $W/anchors.tsv > $W/anchors.raw.tsv.gz
-python3 scripts/fix_pin_offsets.py $W/anchors.raw.tsv.gz /path/to/reads.fasta.fai $W/anchors.pinfix.tsv.gz --drop-collisions
-zcat $W/anchors.pinfix.tsv.gz > $W/anchors.tsv
-
-# 3. everything else
-sbatch submit_workflow.sh configs/my_run.overlay.yaml
-```
+`vg_call.full_reads_fasta` needs its `.fai` (`samtools faidx`): the vg call step reads each read's length from it
+to move vg call's pin offsets to the junctions shasta2 expects ([docs/DETAILS.md](docs/DETAILS.md#pin-offsets)).
 
 Without SLURM, run Snakemake directly with `--cores N` and the same `--configfile config.yaml <overlay>` arguments
 (`--configfile` takes every argument after it, so targets go before it).

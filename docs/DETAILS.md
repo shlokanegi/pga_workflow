@@ -70,6 +70,8 @@ vg call <sampled graph with CHM13> -S CHM13 -s HG002 -t 64 --read-likelihood \
   filesystem pays the latency each time.
 - `vg.info` beside the output records the build (commit, date, flags) and the exact command. A call fails if the
   anchors' `#vg-version` does not name the set's commit, or if its VCF has no records.
+- The same job then moves the anchors' pins to junctions ([Pin offsets](#pin-offsets)), so the anchors TSV the
+  later steps read is always the fixed one.
 - vg is built with `scripts/build_vg.sh <commit>`: a static binary `vg_<sha9>` plus `vg_<sha9>.info`, built for the
   nehalem x86-64 target so it runs on any node. Unset `CPATH` and similar include-path variables first: headers
   from other installs on those paths can break the static link.
@@ -89,8 +91,14 @@ of a read share a junction. Anchors of neighbouring sites can share a read posit
 removes those pins (the read keeps its other anchors), lists them, and checks again. The output carries a `#note`
 line saying it was rewritten.
 
-The fix stays a manual step, run once on each anchors TSV before the workflow converts it (README, Quick start),
-until vg call writes junctions itself. Converted anchors are never shifted twice: the workflow does not apply it.
+Until vg call writes junctions itself, the vg call step runs the fix on every call it makes, with each read's length
+from `vg_call.full_reads_fasta`'s `.fai`, and records it in `vg.info`. On PGA cov 10's whole-genome call (581
+million pins) it takes about 30 minutes and 25 GB, after vg call's 41 minutes.
+
+- It runs only when vg call runs. A call made before, or made elsewhere and placed in `<vgcall_dir>` already fixed
+  (as PGA cov 10's was), is never shifted twice.
+- `fix_pin_offsets: false` on an anchor set skips it, for a vg build that writes junctions itself.
+- A `raw_tsv` set is used as given: run `scripts/fix_pin_offsets.py` on it first.
 
 ## Splitting the call per chromosome
 
@@ -270,6 +278,7 @@ below).
 | Step | Jobs | Longest | Peak memory |
 |---|---|---|---|
 | vg call, whole genome, 64 threads | 1 | 41 min | 158 GB |
+| pins moved to junctions (in the same job) | 1 | 30 min | 25 GB |
 | split per chromosome | 1 | 5 min | 0.4 GB |
 | reads per chromosome | 1 | 18 min | 1.3 GB |
 | TSV to JSON | 22 | 1.5 min | 0.4 GB |
@@ -286,8 +295,10 @@ its run time and peak memory to `benchmarks/`.
 
 ## Working on the workflow
 
-- After changing the Snakefile, rerun existing results with `--rerun-triggers mtime`. Otherwise Snakemake reruns
-  every job whose command text changed.
+- `submit_workflow.sh` runs Snakemake with `--rerun-triggers mtime`: a job reruns only when one of its inputs is
+  newer than its outputs. Snakemake's default would also redo every job whose command or parameters changed, so
+  an edit to the Snakefile would redo finished vg calls and assemblies. To redo a step on purpose, delete its
+  outputs.
 - A run is driven best by its own overlay and an explicit list of targets, so adding a setting does not change what
   earlier runs ask for.
 - Keep `config.template.yaml` and `configs/examples/` in step with the Snakefile, and add every change to
@@ -295,7 +306,7 @@ its run time and peak memory to `benchmarks/`.
 
 ## Known limitations
 
-- **Manual pin-offset step** between the vg call and the rest of the workflow ([Pin offsets](#pin-offsets)).
+- **Pin offsets are fixed after the call** ([Pin offsets](#pin-offsets)), until vg call writes junctions itself.
 - **chrX and chrY are not scored**: the scoring needs both haplotypes of a chromosome.
 - **Centromeres are not scored**: cenSat ± 30 kb is masked.
 - **shasta2 325b9ac is not deterministic across runs**: on identical anchors, reruns can differ in contig names and

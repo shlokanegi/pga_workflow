@@ -2,7 +2,7 @@
 # vg-call anchor-set testing workflow
 #
 #   [vg call at a vg_commit: one job per chromosome, or one whole-genome job split per chromosome
-#    -> anchors TSV + VCF]
+#    -> anchors TSV, its pin offsets moved to junctions, + VCF]
 #   raw vg-call anchors -> JSON                          per chromosome in `chroms`
 #     -> [VNTR pruning]                                  per anchor_set (vntr_prune_modes add pruned copies)
 #       -> quality filter (gqn / rel)                    x qual
@@ -171,6 +171,9 @@ for _a, _s in config["anchor_sets"].items():
         raise WorkflowError(f"anchor set {_a} sets vntr_prune but config.yaml has no `vntr_pruning:` block")
     if _s.get("wholegenome") and not _s.get("vg_commit"):
         raise WorkflowError(f"anchor set {_a}: `wholegenome: true` needs `vg_commit:` (it runs vg call)")
+    if "fix_pin_offsets" in _s and (_s.get("raw_tsv") or not isinstance(_s["fix_pin_offsets"], bool)):
+        raise WorkflowError(f"anchor set {_a}: fix_pin_offsets is true or false, for a vg_commit set (the vg call "
+                            f"step applies it); a raw_tsv is used as it is, so give it with its pins fixed")
 
 VG_SETS = {_a: _s for _a, _s in config["anchor_sets"].items() if _s.get("vg_commit")}
 # `wholegenome: true` sets get their per-chromosome anchors and VCF by splitting one whole-genome vg call
@@ -675,10 +678,27 @@ def read_args():
     return f'--gaf-base "$stage/{gaf_db}" --gbz-base "$stage/{gbz_db}" --gaf-base-binary {GBZ_BASE}'
 
 
+# Pin offsets. vg call (as of 8d3cc33ef) writes each pin as the index of the base before it, while shasta2 places an
+# anchor at the junction between two bases, so the vg call step moves every pin to its junction
+# (scripts/fix_pin_offsets.py --drop-collisions; docs/DETAILS.md, "Pin offsets"). It needs every read's length,
+# from vg_call.full_reads_fasta's .fai. `fix_pin_offsets: false` on an anchor set skips it, for a vg build that
+# writes junctions itself. The fix happens only when vg call runs, so a call made before (or one made elsewhere
+# and placed in <vgcall_dir>, already fixed) is never shifted twice.
+READ_FAI = f"{VC['full_reads_fasta']}.fai" if VC.get("full_reads_fasta") else ""
+
+
+def fix_pins_of(vgset):
+    return 1 if VG_SETS[vgset].get("fix_pin_offsets", True) else 0
+
+
 # Shared by vg_call (one chromosome, -p) and vg_call_wholegenome (-S): each sets params.select (which
 # reference paths to call) and params.tag (names the staging directory).
 VG_CALL_SHELL = r"""
         set -euo pipefail
+        if [ {params.fix_pins} = 1 ] && [ ! -s "{params.read_fai}" ]; then
+            echo "FATAL: moving the pins to junctions needs every read's length, from vg_call.full_reads_fasta's .fai" \
+                "('{params.read_fai}'); make it with samtools faidx" > {log}; exit 1
+        fi
         export TMPDIR="${{TMPDIR:-{TMP_FALLBACK}}}"
         stage="$TMPDIR/vgcall_{params.tag}_${{SLURM_JOB_ID:-$$}}"
         need_kb=$(du -skL {input.stage} | awk '{{s += $1}} END {{print s + 20 * 1024 * 1024}}')
@@ -693,10 +713,12 @@ VG_CALL_SHELL = r"""
         cp {input.stage} "$stage/"
         echo "[$(date +%T)] staged" >> {log}
 
+        anchors={output.anchors}
+        if [ {params.fix_pins} = 1 ]; then anchors={output.anchors}.vgcall_raw; fi
         cmd=({input.vg} call {input.graph} {params.select} -s {params.sample} -t {threads} --progress
              --read-likelihood {params.args}
              {params.reads}
-             --anchors-out {output.anchors})
+             --anchors-out "$anchors")
         {{ cat {input.vg}.info; printf 'command\t%s\n' "${{cmd[*]}}";
            printf 'staged_from\t%s\n' "{input.stage}"; }} > {output.info}
         "${{cmd[@]}}" 2>> {log} > {output.vcf}
@@ -704,8 +726,14 @@ VG_CALL_SHELL = r"""
         if ! grep -q -v -m1 '^#' {output.vcf}; then
             echo "FATAL: {output.vcf} has no records" >> {log}; exit 1
         fi
-        if ! grep -m1 '^#vg-version' {output.anchors} | grep -q "g{params.commit7}"; then
+        if ! grep -m1 '^#vg-version' "$anchors" | grep -q "g{params.commit7}"; then
             echo "FATAL: anchors #vg-version does not name commit {params.commit7}" >> {log}; exit 1
+        fi
+        if [ {params.fix_pins} = 1 ]; then
+            python3 scripts/fix_pin_offsets.py "$anchors" {params.read_fai} {output.anchors} --drop-collisions >> {log} 2>&1
+            printf 'pin_fix\t%s\n' "scripts/fix_pin_offsets.py --drop-collisions (strand 0 +1, strand 1 -1; read lengths from {params.read_fai})" >> {output.info}
+            rm -f "$anchors"
+            echo "[$(date +%T)] pin offsets moved to junctions" >> {log}
         fi
         """
 
@@ -717,6 +745,7 @@ rule vg_call:
 
     <chrom>.vg.info records the build (copied from the binary's .info) and the exact command. The run is
     refused if the anchors' #vg-version does not name the set's vg_commit, or if the VCF has no records.
+    The pins are then moved to junctions (see "Pin offsets" above), and vg.info says so.
 
     The read files (vg_call.read_source) are copied to the node's local disk first and removed on exit:
     every read window is a random read (a `gbz-base query`, or a tabix seek), which over the shared
@@ -742,6 +771,8 @@ rule vg_call:
         select  = lambda w: f"-p {VC.get('ref_sample', '')}#0#{w.chrom}",
         tag     = lambda w: f"{w.vgset}_{w.chrom}",
         sample  = config["sample"],
+        fix_pins = lambda w: fix_pins_of(w.vgset),
+        read_fai = READ_FAI,
     log:
         f"{VGLOGS}/{{vgset}}/vg_call_{{chrom}}.log",
     benchmark:
@@ -754,9 +785,11 @@ rule vg_call:
 
 
 rule vg_call_wholegenome:
-    """Whole-genome `vg call` (-S <ref_sample>) with the same arguments as vg_call. For a `wholegenome: true`
-    set this is the set's one vg call, which rule split_wholegenome cuts into chromosomes; for any other
-    set it is a timing test (vg_call.wholegenome_test), whose benchmark TSV is the point."""
+    """Whole-genome `vg call` (-S <ref_sample>) with the same arguments as vg_call, pins moved to junctions
+    the same way (about 30 min and 25 GB on PGA cov 10's call, after vg call's 41 min). For a
+    `wholegenome: true` set this is the set's one vg call, which rule split_wholegenome cuts into
+    chromosomes; for any other set it is a timing test (vg_call.wholegenome_test), whose benchmark TSV is
+    the point (its log has the time vg call itself took)."""
     output:
         anchors = f"{VGCALL}/{{vgset}}/wholegenome/anchors.tsv",
         vcf     = f"{VGCALL}/{{vgset}}/wholegenome/calls.vcf",
@@ -773,6 +806,8 @@ rule vg_call_wholegenome:
         select  = f"-S {VC.get('ref_sample', '')}",
         tag     = lambda w: f"{w.vgset}_wholegenome",
         sample  = config["sample"],
+        fix_pins = lambda w: fix_pins_of(w.vgset),
+        read_fai = READ_FAI,
     log:
         f"{VGLOGS}/{{vgset}}/vg_call_wholegenome.log",
     benchmark:

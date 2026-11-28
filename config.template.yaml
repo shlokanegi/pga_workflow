@@ -22,13 +22,14 @@ sample: HG002        # sample name in vg call's VCF and in the alignment file na
 #     vg_args:   "..."      vg call options, added after --read-likelihood
 #     wholegenome: true     one whole-genome vg call, cut into chromosomes (without it, one vg call per chromosome)
 #   or, for anchors made elsewhere:
-#     raw_tsv:   <file>     a vg call anchors TSV (--anchors-out) for one chromosome
+#     raw_tsv:   <file>     a vg call anchors TSV (--anchors-out) for one chromosome, its pins already moved to
+#                           junctions with scripts/fix_pin_offsets.py (docs/DETAILS.md, "Pin offsets")
 #     chrom:     <chrom>    the chromosome it covers
 #     vcf:       <file>     its VCF (only some quality-filter rescues need it)
 #   Optional: vntr_prune: <mode> prunes this set alone instead of through vntr_prune_modes;
-#             drop_anchors: <file of anchor names> (raw_tsv sets only).
-# vg call writes each pin offset as the base before the pin, while shasta2 wants the junction: run
-# scripts/fix_pin_offsets.py on every anchors TSV before the workflow converts it (docs/DETAILS.md, "Pin offsets").
+#             drop_anchors: <file of anchor names> (raw_tsv sets only);
+#             fix_pin_offsets: false (vg_commit sets) keeps vg call's pin offsets as written. The vg call step moves
+#             them to junctions by default, as shasta2 needs; turn it off only for a vg that writes junctions itself.
 anchor_sets: {}
 
 
@@ -81,15 +82,16 @@ vg_call:
   reads_gaf_index:  /path/to/reads_on_sampled_graph.sorted.gaf.gz.tbi   # tabix -p gaf
   read_source:      tabix      # tabix: the sorted GAF through its index; gafbase: GBZ-base / GAF-base databases
   gbz_base_bin_dir: /path/to/gbz-base/bin               # gbz-base and gaf-base (read_source: gafbase only)
-  full_reads_fasta: /path/to/reads.fasta                # all reads (wholegenome sets take each chromosome's from it)
+  full_reads_fasta: /path/to/reads.fasta                # all reads, indexed (.fai: read lengths for the pin fix);
+                                                        # wholegenome sets take each chromosome's reads from it
   ref_sample:       CHM13      # reference paths are <ref_sample>#0#<chrom>
   graph_vg_commit:  8d3cc33ef  # vg build that reads the graph for node ranges and VNTR walks
   threads:          64         # one vg call per chromosome (sets without wholegenome)
   mem_mb:           200000
   runtime:          720        # minutes
-  wholegenome_threads: 64      # the whole-genome call (wholegenome sets): 41 min, 158 GB for the PGA cov 10 call
-  wholegenome_mem_mb:  240000
-  wholegenome_runtime: 120
+  wholegenome_threads: 64      # the whole-genome call (wholegenome sets): 41 min, 158 GB for the PGA cov 10 call,
+  wholegenome_mem_mb:  240000  # then about 30 min and 25 GB to move its pins to junctions
+  wholegenome_runtime: 180
   wholegenome_test:    false   # true: also time one whole-genome call for each per-chromosome set
 
 

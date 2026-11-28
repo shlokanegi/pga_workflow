@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Rewrite a vg-call anchors TSV so its pin offsets reach shasta2 as the junctions they describe.
 
-    fix_pin_offsets.py <in.tsv.gz> <read_lengths.tsv> <out.tsv.gz> [--drop-collisions]
+    fix_pin_offsets.py <in.tsv[.gz]> <read_lengths.tsv> <out.tsv[.gz]> [--drop-collisions]
+
+A .gz input or output is read or written gzipped, anything else as plain text. <read_lengths.tsv> is
+read name, tab, length per line: a reads FASTA's .fai works. The workflow runs this in its vg call
+step (rules vg_call and vg_call_wholegenome) on every call it makes.
 
 The TSV gives each pin as the index of the last base before it, read in the site's direction
 (strand 0: the pin follows base `offset`; strand 1: it precedes base `offset`). Shasta2 places an
@@ -33,6 +37,16 @@ from collections import defaultdict
 
 src, lens_path, dst = sys.argv[1:4]
 drop_collisions = "--drop-collisions" in sys.argv[4:]
+
+
+def open_tsv(path, mode, gz=None):
+    """gzip for a .gz path (or gz=True), plain text otherwise."""
+    if path.endswith(".gz") if gz is None else gz:
+        return gzip.open(path, mode, compresslevel=3) if "w" in mode else gzip.open(path, mode)
+    return open(path, mode)
+
+
+
 lens = {}
 with open(lens_path) as fh:
     for line in fh:
@@ -44,7 +58,7 @@ names = {}
 junctions = defaultdict(list)          # read id -> junctions in the strand-0 frame, as shasta2 sees them
 n_r = n_shift = n_end0 = n_end1 = 0
 note_written = False
-with gzip.open(src, "rt") as fh, gzip.open(dst, "wt", compresslevel=3) as out:
+with open_tsv(src, "rt") as fh, open_tsv(dst, "wt") as out:
     for line in fh:
         if line[0] == "#":
             if line.startswith("#read\t"):
@@ -96,7 +110,7 @@ if dups and drop_collisions:
     tmp = dst + ".tmp"
     dropped = []
     anchor = None
-    with gzip.open(dst, "rt") as fh, gzip.open(tmp, "wt", compresslevel=3) as out:
+    with open_tsv(dst, "rt") as fh, open_tsv(tmp, "wt", gz=dst.endswith(".gz")) as out:
         for line in fh:
             if line[0] == "A":
                 anchor = line.rstrip("\n")
