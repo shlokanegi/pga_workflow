@@ -67,5 +67,5 @@ shasta2_params:
   - name: s325pssdecf015
     flags:
       - {flag: --min-anchor-graph-edge-coverage-fraction, short: ecf, value: 0.15}
-      # To also align and score Assembly-Pseudo (the conf already writes it), add:
+      # To also write Assembly-Pseudo-NoSequence.gfa (the conf already writes Assembly-Pseudo), add:
       # - {flag: --create-pseudo-assembly, short: pseudo}

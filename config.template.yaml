@@ -8,11 +8,11 @@
 # current PGA cov 10 assemblies, and the defaults below are the same method.
 #
 # Every combination of the sweep axes (vntr_prune_modes x quals x macs x shasta2_params) on every
-# chromosome is one shasta2 assembly plus its alignment and metrics. Check the job count with a dry run (-n) first.
+# chromosome is one shasta2 assembly. Check the job count with a dry run (-n) first.
 
 run_name: "pga"      # results/<run_name>/, logs/<run_name>/ and benchmarks/<run_name>/
-chroms: [chr20]      # chromosomes to assemble and score (autosomes: the scoring needs both HG002 haplotypes)
-sample: HG002        # sample name in vg call's VCF and in the alignment file names
+chroms: [chr20]      # chromosomes to assemble, one assembly each
+sample: HG002        # the sample's name in vg call's VCF (vg call -s)
 
 
 # ---- anchor sets ---------------------------------------------------------------------------
@@ -52,7 +52,7 @@ macs: [10]
 #   flag   the option, passed as written          short  its label in the folder name
 #   value  omit for a switch                      tag    a short label to use for a path value
 # The folder name joins short + value in order; `name:` replaces it. Options given here override shasta2_conf.
-# Listing --create-pseudo-assembly (the conf already sets it) also aligns and scores Assembly-Pseudo.
+# Listing --create-pseudo-assembly (the conf already sets it) also writes Assembly-Pseudo-NoSequence.gfa.
 # `bin: <shasta2 binary>` runs one set with another binary (it then needs a `name:`).
 shasta2_params:
   - name: s325pssdecf015
@@ -65,12 +65,6 @@ shasta2_params:
 # <vgcall_dir>/<set>/chroms/{chrom}.reads.fasta: the workflow writes those from vg_call.full_reads_fasta, taking the
 # reads that chromosome's anchors name. reads_fasta_by_chrom: {chr20: <FASTA>} overrides it per chromosome.
 reads_fasta: /path/to/reads/{chrom}.fasta
-
-# Truth for scoring: HG002 Q100 v1.1 (<chrom>_MATERNAL / <chrom>_PATERNAL) and its cenSat annotation.
-reference:  /path/to/hg002v1.1.fasta
-fai:        /path/to/hg002v1.1.fasta.fai
-censat_bed: /path/to/hg002v1.1.cenSatv2.0.bed
-asm_preset: asm10    # names the alignment files; scripts/alignment_chain.sh aligns with minimap2 -x asm10
 
 # vg call. vgcall_dir holds each vg_commit set's calls (shared by every run that names the set) and the files made
 # from the graph (node ranges, VNTR walks), so a run on another graph needs its own vgcall_dir.
@@ -97,30 +91,22 @@ vg_call:
 
 # ---- tools ---------------------------------------------------------------------------------
 # shasta2 built from github.com/shlokanegi/shasta2 at the commit CHANGELOG.md names (325b9ac plus our changes;
-# docs/DETAILS.md, "shasta2"), and the pangenome conf that ships with shasta2. The container converts anchor JSON into shasta2's binary format; its shasta2 Python
-# module must write the format the binary reads (containers/shasta2-convert/).
+# docs/DETAILS.md, "shasta2"), and the pangenome conf that ships with shasta2. The container converts anchor JSON
+# into shasta2's binary format; its shasta2 Python module must write the format the binary reads
+# (containers/shasta2-convert/).
 shasta2_bin:       /path/to/shasta2_325b9ac_bc1kmmpsc2pbx2pssd
 shasta2_conf:      /path/to/shasta2/conf/ONT-R10.4.1-sup5.0.0-40x-60kb-Q25-pangenome-2026.10.08.conf
 shasta2_container: docker://quay.io/shnegi/test-shasta2:b2fe0b9
 singularity_binds:          # host folders the container must see (reads, results), as in singularity -B
   - /path/to/data:/path/to/data
-minimap2:        /path/to/minimap2
-analyze_paf:     /path/to/analyzePaf
-lassen:          /path/to/lassen
 
 # Bundled scripts, relative to the workflow folder (absolute paths also work).
 scripts:
   filter_by_meta:    scripts/anchor_json/filter_anchors_json_by_meta.py
   filter_by_cov:     scripts/anchor_json/filter_anchors_json_by_coverage.py
   tsv_to_json:       scripts/vgcall_anchors_to_json_pin.py   # names pins that share a node <snarl>@s<slot>@n<node>@p<pin>
-  clip_censat:       scripts/metrics/clip_censats_from_paf.py
-  paf_metrics:       scripts/metrics/paf_metrics.py
-  uncovered_bed:     scripts/metrics/emit_uncovered_bed.py
-  error_beds:        scripts/metrics/emit_error_beds.py
   anchor_funnel:     scripts/metrics/anchor_funnel_stats.py
-  contig_censat_csv: scripts/contig_censat_bandage_csv.py
   prune_anchors:     scripts/vntr/08_apply_drops.py
-  anchors_to_ref:    scripts/anchors_to_ref_bed_for_shasta2.py
 
 
 # ---- step parameters -----------------------------------------------------------------------
@@ -132,13 +118,6 @@ vntr_pruning:
   censat_bed: /path/to/chm13v2.0.cenSat.v2.0.bed               # CHM13 cenSat (anchors are placed on CHM13)
   threads:    16
   min_span:   1000     # a VNTR cluster counts as long from this read or CHM13 span (bp); S<n> in a mode overrides it
-
-# Assembly scoring. Keep these identical across runs you compare.
-metrics:
-  censat_flank: 30000   # cenSat +/- this many bp is not scored
-  min_mapq: 1
-  min_contig_len: 10
-  min_mismatch_q: 20
 
 
 # ---- compute -------------------------------------------------------------------------------

@@ -10,7 +10,10 @@
 #                                                                 see "coverage policies" below)
 #           -> shasta2 ExternalAnchors
 #             -> shasta2 assembly                        x shasta2_params
-#               -> align to HG002v1.1 -> metrics / uncovered BED / anchor funnel
+#   plus, per (qual, mac), the anchor funnel: hom/het sites left after each filter
+#
+# The workflow ends at the assemblies. Evaluating them (e.g. with GQC against a truth assembly) is a separate,
+# optional step, so a genome without a truth runs the same way.
 #
 # The path layout mirrors that nesting exactly, which is the point: every stage is shared by
 # everything downstream of it. One quality-filtered JSON serves all macs. Flattening the paths
@@ -80,13 +83,8 @@ TMP_FALLBACK = str(config.get("tmp_dir") or "/tmp")
 
 ANCHOR_SETS = config["anchor_sets"]
 S = {k: _wf_path(v) for k, v in config["scripts"].items()}
-M = config["metrics"]
 V = dict(config.get("vntr_pruning", {}))
 V["scripts"] = _wf_path(V.get("scripts", ""))
-# scripts/alignment_chain.sh takes its tools and reference from the environment
-ALN_ENV = (f"PGA_MINIMAP2={config['minimap2']} PGA_ANALYZE_PAF={config['analyze_paf']} "
-           f"PGA_CLIP_CENSAT={S['clip_censat']} PGA_CENSAT_BED={config['censat_bed']} "
-           f"PGA_LASSEN={config['lassen']} PGA_REFERENCE={config['reference']} ")
 # folders the shasta2 container must see (reads, outputs); config.yaml: singularity_binds
 SING_BINDS = " ".join(f"-B {b}" for b in config.get("singularity_binds", []))
 VC = config.get("vg_call", {})
@@ -272,10 +270,6 @@ def raw_tsv(aset, chrom):
     if spec.get("raw_tsv"):
         return spec["raw_tsv"]
     return f"{VGCALL}/{DERIVED_FROM.get(aset, aset)}/chroms/{chrom}.anchors.tsv"
-
-
-def vg_commit_of(aset):
-    return str(source_spec(aset).get("vg_commit") or "external")
 
 
 def aset_vcf(aset, chrom):
@@ -499,15 +493,6 @@ def all_points():
         yield dict(chrom=chrom, aset=aset, qual=qtag, mac=mac, shasta=sname)
 
 
-all_assemblies = all_points
-
-
-def point_out(p, rel):
-    """A file inside one assembly's alignment directory (aln/.../<shasta>/raw/)."""
-    return (f"{RESULTS}/{p['chrom']}/{p['aset']}/aln/{p['qual']}/mac{p['mac']}/"
-            f"{p['shasta']}/raw/{rel}")
-
-
 def asm_out(p, rel):
     """A file inside one assembly's asm/ directory."""
     return f"{RESULTS}/{p['chrom']}/{p['aset']}/asm/{p['qual']}/mac{p['mac']}/{p['shasta']}/{rel}"
@@ -523,31 +508,16 @@ def pseudo_points():
     return [p for p in all_points() if makes_pseudo(p["shasta"])]
 
 
-def pseudo_out(p, rel):
-    """A file inside one pseudo-assembly's alignment directory (aln/.../<shasta>/pseudo/)."""
-    return (f"{RESULTS}/{p['chrom']}/{p['aset']}/aln/{p['qual']}/mac{p['mac']}/"
-            f"{p['shasta']}/pseudo/{rel}")
-
-
 rule all:
     input:
-        f"{RESULTS}/summary.tsv",
         [f"{VGCALL}/{s}/wholegenome/anchors.tsv" for s in VG_SETS] if VC.get("wholegenome_test") else [],
-        [point_out(p, "metrics/metrics.tsv") for p in all_points()],
-        [point_out(p, "metrics/uncovered.bed") for p in all_points()],
-        [point_out(p, "metrics/mismatches.bed") for p in all_points()],
-        [point_out(p, "metrics/indels.bed") for p in all_points()],
-        [pseudo_out(p, f"metrics/{f}") for p in pseudo_points()
-         for f in ("metrics.tsv", "uncovered.bed", "mismatches.bed", "indels.bed")],
+        [asm_out(p, "ShastaRun/Assembly-Final.fasta") for p in all_points()],
         [asm_out(p, "ShastaRun/Assembly-Pseudo-NoSequence.gfa") for p in pseudo_points()],
+        [f"{RESULTS}/{p['chrom']}/{p['aset']}/anchors/{p['qual']}/mac{p['mac']}/AnchorsFromJson.csv"
+         for p in all_points()],
         [f"{RESULTS}/{p['chrom']}/{p['aset']}/funnel/{p['qual']}__mac{p['mac']}.tsv"
          for p in all_points()],
         [f"{RESULTS}/{chrom}/{aset}/funnel/anchor_funnel.png" for chrom, aset in set_chrom_pairs()],
-        [asm_out(p, f"anchor_annotations/all_anchors_{config['asm_preset']}.tsv")
-         for p in all_assemblies()],
-        [asm_out(p, f"anchor_annotations/all_anchors_{config['asm_preset']}.sorted.bed")
-         for p in all_assemblies()],
-        [asm_out(p, "contig_censat_bandage.csv") for p in all_assemblies()],
 
 
 # =====================================================================================
@@ -741,7 +711,7 @@ VG_CALL_SHELL = r"""
 rule vg_call:
     """`vg call --read-likelihood` on one chromosome of the whole graph (-p <ref_sample>#0#<chrom>), with
     this set's vg build and vg_args. One job per chromosome in `chroms`, all in parallel, so only the
-    chromosomes being scored are called and no per-chromosome graph is needed.
+    chromosomes being assembled are called and no per-chromosome graph is needed.
 
     <chrom>.vg.info records the build (copied from the binary's .info) and the exact command. The run is
     refused if the anchors' #vg-version does not name the set's vg_commit, or if the VCF has no records.
@@ -1063,7 +1033,7 @@ def src_triple(w):
             "meta_json": f"{d}/anchors.meta.json"}
 
 
-localrules: link_raw_anchors, contig_censat_csv
+localrules: link_raw_anchors
 
 
 rule link_raw_anchors:
@@ -1498,7 +1468,9 @@ rule convert_to_shasta2:
 rule anchors_from_json:
     """name,i+,i- per JSON array index -- shasta2's AnchorId convention (index i -> i+/i-).
 
-    Needed by the hom/het funnel's in_assembly stage. The container's convert step does not emit it.
+    shasta2 numbers the anchors by their place in the JSON, so this table turns the anchor ids in
+    ShastaRun's files (AssemblyDetails-Final.csv, the GFAs) back into anchor names. The container's
+    convert step does not write it.
     """
     output:
         f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/AnchorsFromJson.csv",
@@ -1581,258 +1553,17 @@ rule shasta2_assembly:
         """
 
 
-rule anchors_to_ref:
-    """Project this assembly's anchors onto HG002 v1.1 reference coordinates.
-
-    Reuses anchors_to_ref_bed_for_shasta2.py unchanged from test_lr_giraffe_assembly (same tool
-    that already does this for the shasta2-external assemblies there) -- it only needs
-    AssemblyDetails-Final.csv, the assembly's PAF, and (optionally) an anchor-id -> name mapping,
-    none of which are vg-call-specific. Each AssemblyDetails-Final.csv step contributes two
-    anchor instances (anchorA at the step's start, anchorB at its end); the script projects each
-    instance's contig offset through the PAF's CIGAR.
-
-    No --anchor-snarl-tsv: that flag exists to translate a vg-anchors node-path into its
-    separate numeric snarl_id (a vg-anchors-only indirection). A vg-call anchor name already
-    contains its own snarl as a substring (`<snarl>@s<slot>@n<node>`), so AnchorsFromJson.csv's
-    id->name mapping alone is enough; the output's name column carries the full vg-call anchor
-    name rather than a bare numeric id.
-    """
-    output:
-        tsv        = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/anchor_annotations/all_anchors_{config['asm_preset']}.tsv",
-        bed        = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/anchor_annotations/all_anchors_{config['asm_preset']}.bed",
-        sorted_bed = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/anchor_annotations/all_anchors_{config['asm_preset']}.sorted.bed",
-    input:
-        script           = S["anchors_to_ref"],
-        assembly_details = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/AssemblyDetails-Final.csv",
-        paf              = lambda w: (f"{RESULTS}/{w.chrom}/{w.aset}/aln/{w.qual}/mac{w.mac}/{w.shasta}/raw/"
-                                       f"{config['sample']}_{w.aset}_{w.chrom}_ZOOMED_shasta_to_hg002_"
-                                       f"minimap_{config['asm_preset']}.paf"),
-        anchors_from_json = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/AnchorsFromJson.csv",
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/anchors_to_ref_{{qual}}_mac{{mac}}_{{shasta}}.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/anchors_to_ref_{{qual}}_mac{{mac}}_{{shasta}}.tsv",
-    resources:
-        mem_mb = 16000, runtime = 60, slurm_partition = PART["medium"],
-    shell:
-        """
-        python3 {input.script} \
-            --assembly-details {input.assembly_details} \
-            --paf {input.paf} \
-            --anchor-length 1 \
-            --anchors-from-json {input.anchors_from_json} \
-            --out-tsv {output.tsv} --out-bed {output.bed} > {log} 2>&1
-        head -1 {output.bed} > {output.sorted_bed}
-        tail -n +2 {output.bed} | sort -k1,1 -k2,2n >> {output.sorted_bed}
-        """
-
-
-rule contig_censat_csv:
-    """Bandage CSV for this assembly's GFA (ShastaRun/Assembly-Final*.gfa; File > Load CSV data): colours each
-    contig by where its primary alignments to HG002 land relative to cenSat -- red (>= 50% of the aligned
-    reference span is cenSat), light red (some cenSat), amber (within metrics.censat_flank of cenSat, i.e. the
-    metrics' exclusion), blue (outside), grey (unaligned). Uses the RAW PAF: the GFA's segments are the raw
-    assembly's contigs. Extra columns (cenSat bp, fraction, classes, alignments) show up as Bandage labels.
-    """
-    output:
-        csv = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/contig_censat_bandage.csv",
-    input:
-        script = S["contig_censat_csv"],
-        fasta  = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/Assembly-Final.fasta",
-        paf    = lambda w: (f"{RESULTS}/{w.chrom}/{w.aset}/aln/{w.qual}/mac{w.mac}/{w.shasta}/raw/"
-                            f"{config['sample']}_{w.aset}_{w.chrom}_ZOOMED_shasta_to_hg002_"
-                            f"minimap_{config['asm_preset']}.paf"),
-        censat = config["censat_bed"],
-    params:
-        flank = M["censat_flank"],
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/contig_censat_csv_{{qual}}_mac{{mac}}_{{shasta}}.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/contig_censat_csv_{{qual}}_mac{{mac}}_{{shasta}}.tsv",
-    shell:
-        "python3 {input.script} --fasta {input.fasta} --paf {input.paf} --censat-bed {input.censat} "
-        "--flank {params.flank} --out {output.csv} > {log} 2>&1"
-
-
 # =====================================================================================
-# 4. alignment to HG002v1.1
+# 4. pseudo-assembly graph, anchor funnel
 # =====================================================================================
-rule align_assembly:
-    output:
-        paf = (f"{RESULTS}/{{chrom}}/{{aset}}/aln/{{qual}}/mac{{mac}}/{{shasta}}/raw/"
-               f"{config['sample']}_{{aset}}_{{chrom}}_ZOOMED_shasta_to_hg002_"
-               f"minimap_{config['asm_preset']}.paf"),
-    input:
-        asm = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/Assembly-Final.fasta",
-    params:
-        outdir = lambda w, output: os.path.dirname(output.paf),
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/align_{{qual}}_mac{{mac}}_{{shasta}}_raw.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/align_{{qual}}_mac{{mac}}_{{shasta}}_raw.tsv",
-    threads: 8
-    resources:
-        mem_mb = 60000, runtime = 360, slurm_partition = PART["medium"],
-    shell:
-        ALN_ENV + "bash scripts/alignment_chain.sh {input.asm} {params.outdir} {output.paf} {threads} "
-        "> {log} 2>&1"
-
-
-# =====================================================================================
-# 5. metrics
-# =====================================================================================
-def point_paf(w):
-    return (f"{RESULTS}/{w.chrom}/{w.aset}/aln/{w.qual}/mac{w.mac}/{w.shasta}/raw/"
-            f"{config['sample']}_{w.aset}_{w.chrom}_ZOOMED_shasta_to_hg002_"
-            f"minimap_{config['asm_preset']}.paf")
-
-
-# Per-run outputs: each shasta2 assembly's alignment gets its own metrics/ dir holding the
-# metrics TSV and the three BEDs, so everything about one run sits together. summary.tsv
-# aggregates across them.
-RUNDIR = (f"{RESULTS}/{{chrom}}/{{aset}}/aln/{{qual}}/mac{{mac}}/{{shasta}}/raw")
-
-
-rule metrics:
-    output:
-        f"{RUNDIR}/metrics/metrics.tsv",
-    input:
-        paf = point_paf,
-    params:
-        # tracked by the params rerun trigger: changing metrics.censat_flank re-scores every run
-        censat_flank = M["censat_flank"],
-        vg_commit    = lambda w: vg_commit_of(w.aset),
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/metrics_{{qual}}_mac{{mac}}_{{shasta}}_raw.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/metrics_{{qual}}_mac{{mac}}_{{shasta}}_raw.tsv",
-    resources:
-        mem_mb = 32000, runtime = 120, slurm_partition = PART["medium"],
-    shell:
-        "python3 {S[paf_metrics]} --paf {input.paf} --fai {config[fai]} "
-        "--censat-bed {config[censat_bed]} --chrom {wildcards.chrom} "
-        "--censat-flank {params.censat_flank} --min-mapq {M[min_mapq]} "
-        "--min-contig-len {M[min_contig_len]} --min-mismatch-q {M[min_mismatch_q]} "
-        "--label {wildcards.chrom}__{wildcards.aset}__{wildcards.qual}__mac{wildcards.mac}__"
-        "{wildcards.shasta}__raw "
-        "--extra-col chrom={wildcards.chrom} --extra-col anchor_set={wildcards.aset} "
-        "--extra-col vg_commit={params.vg_commit} "
-        "--extra-col qual={wildcards.qual} --extra-col mac={wildcards.mac} "
-        "--extra-col shasta2={wildcards.shasta} --extra-col polish=raw "   # polish column kept: existing metrics.tsv and aggregate_summary.py use it
-        "--out {output} > {log} 2>&1"
-
-
-rule uncovered_bed:
-    output:
-        f"{RUNDIR}/metrics/uncovered.bed",
-    input:
-        paf = point_paf,
-    params:
-        # tracked by the params rerun trigger: changing metrics.censat_flank re-scores every run
-        censat_flank = M["censat_flank"],
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/uncovered_{{qual}}_mac{{mac}}_{{shasta}}_raw.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/uncovered_{{qual}}_mac{{mac}}_{{shasta}}_raw.tsv",
-    resources:
-        mem_mb = 32000, runtime = 120, slurm_partition = PART["medium"],
-    shell:
-        "python3 {S[uncovered_bed]} --paf {input.paf} --fai {config[fai]} "
-        "--censat-bed {config[censat_bed]} --chrom {wildcards.chrom} "
-        "--censat-flank {params.censat_flank} --min-mapq {M[min_mapq]} "
-        "--min-contig-len {M[min_contig_len]} --min-mismatch-q {M[min_mismatch_q]} "
-        "--haplotype BOTH --out-bed {output} > {log} 2>&1"
-
-
-rule error_beds:
-    """Reference positions of every mismatch and indel counted in metrics.tsv.
-
-    Same mask and same kept-contig selection as the metrics, and the script cross-checks its
-    emitted totals against paf_metrics.masked_cs_counts before exiting -- so these BEDs cannot
-    silently drift from the numbers they are supposed to explain.
-
-    INS rows are 1 bp markers at the insertion point (an insertion has no reference span); the
-    real size is the `len` column, so sum that, not the interval width.
-    """
-    output:
-        mismatches = f"{RUNDIR}/metrics/mismatches.bed",
-        indels     = f"{RUNDIR}/metrics/indels.bed",
-    input:
-        paf = point_paf,
-    params:
-        # emit_error_beds.py writes <prefix>.mismatches.bed / <prefix>.indels.bed. The old prefix
-        # stripped ".mismatches.bed" from ".../metrics/mismatches.bed" -- which ends in
-        # "/mismatches.bed" -- giving ".../raw/metrics", so the BEDs landed beside metrics/ as
-        # metrics.mismatches.bed and the rule failed with missing outputs. Write under a named
-        # prefix inside metrics/ and rename onto the declared outputs.
-        prefix = lambda w, output: os.path.join(os.path.dirname(output.mismatches), "errors"),
-        censat_flank = M["censat_flank"],
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/errorbeds_{{qual}}_mac{{mac}}_{{shasta}}_raw.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/errorbeds_{{qual}}_mac{{mac}}_{{shasta}}_raw.tsv",
-    resources:
-        mem_mb = 32000, runtime = 120, slurm_partition = PART["medium"],
-    shell:
-        "python3 {S[error_beds]} --paf {input.paf} --fai {config[fai]} "
-        "--censat-bed {config[censat_bed]} --chrom {wildcards.chrom} "
-        "--censat-flank {params.censat_flank} --min-mapq {M[min_mapq]} "
-        "--min-contig-len {M[min_contig_len]} --min-mismatch-q {M[min_mismatch_q]} "
-        "--out-prefix {params.prefix} > {log} 2>&1 && "
-        "mv {params.prefix}.mismatches.bed {output.mismatches} && "
-        "mv {params.prefix}.indels.bed {output.indels}"
-
-
-# =====================================================================================
-# 5b. pseudo-assemblies
-# =====================================================================================
-# With --create-pseudo-assembly, shasta2 also writes ShastaRun/Assembly-Pseudo.fasta beside the final
-# assembly. It is evaluated exactly as the final one is (the alignment chain, with lassen, then the
-# metrics and the three BEDs), in .../<shasta>/pseudo/ next to .../<shasta>/raw/, and its metrics row
-# carries polish=pseudo. Only the parameter sets with that flag get these targets (pseudo_points).
-#
-# Assembly-Pseudo.fasta is not an output of shasta2_assembly, because only some parameter sets write
-# it. The alignment depends on Assembly-Final.fasta instead, which the same shasta2 run writes, and
-# checks that the pseudo-assembly is there before aligning it.
-PSEUDO_RUNDIR = (f"{RESULTS}/{{chrom}}/{{aset}}/aln/{{qual}}/mac{{mac}}/{{shasta}}/pseudo")
-
-
-def point_paf_pseudo(w):
-    return (f"{RESULTS}/{w.chrom}/{w.aset}/aln/{w.qual}/mac{w.mac}/{w.shasta}/pseudo/"
-            f"{config['sample']}_{w.aset}_{w.chrom}_ZOOMED_shasta_to_hg002_"
-            f"minimap_{config['asm_preset']}.paf")
-
-
-rule align_assembly_pseudo:
-    output:
-        paf = (f"{PSEUDO_RUNDIR}/{config['sample']}_{{aset}}_{{chrom}}_ZOOMED_shasta_to_hg002_"
-               f"minimap_{config['asm_preset']}.paf"),
-    input:
-        final = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/Assembly-Final.fasta",
-    params:
-        asm    = lambda w, input: os.path.join(os.path.dirname(input.final), "Assembly-Pseudo.fasta"),
-        outdir = lambda w, output: os.path.dirname(output.paf),
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/align_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/align_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.tsv",
-    threads: 8
-    resources:
-        # the final assemblies' alignment chain took ~10 min and peaked at 18.2-18.7 GB (minimap2's
-        # index of the diploid reference)
-        mem_mb = 24000, runtime = 40, slurm_partition = PART["medium"],
-    shell:
-        "if [ ! -s {params.asm} ]; then "
-        "echo 'FATAL: no {params.asm} (does this shasta2 parameter set have --create-pseudo-assembly?)' > {log}; "
-        "exit 1; fi; "
-        + ALN_ENV + "bash scripts/alignment_chain.sh {params.asm} {params.outdir} {output.paf} {threads} "
-        "> {log} 2>&1"
-
-
-# The pseudo-assembly's graph without sequences, small enough to open in Bandage, like shasta2's own
-# Assembly-Final-NoSequence.gfa. Segment lengths come from Assembly-Pseudo.fasta, since shasta2
-# writes only an estimated LN:i: for the long pseudo-contigs.
+# With --create-pseudo-assembly in a parameter set (pseudo_points), shasta2 also writes ShastaRun/Assembly-Pseudo.fasta
+# and Assembly-Pseudo.gfa beside the final assembly. They are not outputs of shasta2_assembly, because only some
+# parameter sets write them: the rule below depends on Assembly-Final.fasta, which the same run writes, and checks
+# that the pseudo files are there.
 rule pseudo_nosequence_gfa:
+    """The pseudo-assembly's graph without sequences, small enough to open in Bandage, like shasta2's own
+    Assembly-Final-NoSequence.gfa. Segment lengths come from Assembly-Pseudo.fasta, since shasta2 writes only
+    an estimated LN:i: for the long pseudo-contigs."""
     output:
         f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/Assembly-Pseudo-NoSequence.gfa",
     input:
@@ -1850,64 +1581,6 @@ rule pseudo_nosequence_gfa:
         "echo 'FATAL: no {params.gfa} or {params.fasta} (does this shasta2 parameter set have --create-pseudo-assembly?)' > {log}; "
         "exit 1; fi; "
         "python3 {input.script} {params.gfa} {output} {params.fasta} > {log} 2>&1"
-
-
-rule metrics_pseudo:
-    # The metrics rule's command with the pseudo label and polish=pseudo; keep the two in step.
-    output:
-        f"{PSEUDO_RUNDIR}/metrics/metrics.tsv",
-    input:
-        paf = point_paf_pseudo,
-    params:
-        censat_flank = M["censat_flank"],
-        vg_commit    = lambda w: vg_commit_of(w.aset),
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/metrics_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/metrics_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.tsv",
-    resources:
-        # seconds on one PAF
-        mem_mb = 4000, runtime = 15, slurm_partition = PART["medium"],
-    shell:
-        "python3 {S[paf_metrics]} --paf {input.paf} --fai {config[fai]} "
-        "--censat-bed {config[censat_bed]} --chrom {wildcards.chrom} "
-        "--censat-flank {params.censat_flank} --min-mapq {M[min_mapq]} "
-        "--min-contig-len {M[min_contig_len]} --min-mismatch-q {M[min_mismatch_q]} "
-        "--label {wildcards.chrom}__{wildcards.aset}__{wildcards.qual}__mac{wildcards.mac}__"
-        "{wildcards.shasta}__pseudo "
-        "--extra-col chrom={wildcards.chrom} --extra-col anchor_set={wildcards.aset} "
-        "--extra-col vg_commit={params.vg_commit} "
-        "--extra-col qual={wildcards.qual} --extra-col mac={wildcards.mac} "
-        "--extra-col shasta2={wildcards.shasta} --extra-col polish=pseudo "
-        "--out {output} > {log} 2>&1"
-
-
-use rule uncovered_bed as uncovered_bed_pseudo with:
-    output:
-        f"{PSEUDO_RUNDIR}/metrics/uncovered.bed",
-    input:
-        paf = point_paf_pseudo,
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/uncovered_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/uncovered_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.tsv",
-    resources:
-        mem_mb = 4000, runtime = 15, slurm_partition = PART["medium"],
-
-
-
-use rule error_beds as error_beds_pseudo with:
-    output:
-        mismatches = f"{PSEUDO_RUNDIR}/metrics/mismatches.bed",
-        indels     = f"{PSEUDO_RUNDIR}/metrics/indels.bed",
-    input:
-        paf = point_paf_pseudo,
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/errorbeds_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/errorbeds_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.tsv",
-    resources:
-        mem_mb = 4000, runtime = 15, slurm_partition = PART["medium"],
 
 
 rule anchor_funnel:
@@ -1947,9 +1620,9 @@ rule anchor_funnel:
 rule funnel_plot:
     """Anchor counts surviving each filter stage, per anchor set: plot + a readable long TSV.
 
-    The per-config funnel TSV is wide (four numbers per stage on one row) because that shape joins
-    cleanly into summary.tsv. This reshapes every config for that anchor set into one row per
-    (stage, metric) and plots the progression, which is what you actually read.
+    The per-config funnel TSV is wide (four numbers per stage on one row), one row per configuration.
+    This reshapes every config for that anchor set into one row per (stage, metric) and plots the
+    progression, which is what you actually read.
     """
     output:
         png  = f"{RESULTS}/{{chrom}}/{{aset}}/funnel/anchor_funnel.png",
@@ -1967,22 +1640,3 @@ rule funnel_plot:
         mem_mb = 8000, runtime = 60, slurm_partition = PART["medium"],
     shell:
         "Rscript scripts/plot_anchor_funnel.R {params.prefix} {input} > {log} 2>&1"
-
-
-rule summary:
-    output:
-        f"{RESULTS}/summary.tsv",
-    input:
-        metrics = ([point_out(p, "metrics/metrics.tsv") for p in all_points()]
-                   + [pseudo_out(p, "metrics/metrics.tsv") for p in pseudo_points()]),
-        funnels = [f"{RESULTS}/{p['chrom']}/{p['aset']}/funnel/"
-                   f"{p['qual']}__mac{p['mac']}.tsv" for p in all_points()],
-    log:
-        f"{LOGS}/summary.log",
-    benchmark:
-        f"{BENCH}/summary.tsv",
-    resources:
-        mem_mb = 8000, runtime = 60, slurm_partition = PART["medium"],
-    shell:
-        "python3 scripts/aggregate_summary.py --out {output} "
-        "--metrics {input.metrics} --funnels {input.funnels} > {log} 2>&1"

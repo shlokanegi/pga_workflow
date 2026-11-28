@@ -2,8 +2,8 @@
 # =====================================================================================
 # Anchor counts surviving each filter stage, from the wide funnel TSVs.
 #
-# The funnel TSV is one ROW per configuration with four numbers per stage, which is compact for
-# joining into summary.tsv but unreadable as a progression. This reshapes it long (one row per
+# The funnel TSV is one ROW per configuration with four numbers per stage, which is compact
+# but unreadable as a progression. This reshapes it long (one row per
 # stage per metric), writes that out, and plots it.
 #
 # TWO THINGS THE PLOT IS MEANT TO MAKE OBVIOUS

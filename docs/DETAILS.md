@@ -13,11 +13,12 @@ workflow. The [README](../README.md) covers setup; [CHANGELOG.md](../CHANGELOG.m
 - [Quality filter](#quality-filter)
 - [Coverage filter](#coverage-filter)
 - [shasta2](#shasta2)
-- [Scoring](#scoring)
+- [Anchor funnel](#anchor-funnel)
 - [How the sweep shares work](#how-the-sweep-shares-work)
 - [Resources](#resources)
 - [Working on the workflow](#working-on-the-workflow)
 - [Known limitations](#known-limitations)
+- [Evaluation](#evaluation)
 
 ## Inputs made beforehand
 
@@ -228,34 +229,17 @@ pairing decision to `ShastaRun/PseudoPhasing-opt20.tsv`.
   ([`containers/shasta2-convert/`](../containers/shasta2-convert/)). Read names become shasta2 read indices in the
   order of the reads FASTA. The image's module (shasta2 b2fe0b9) writes the format 325b9ac reads.
 - Outputs: `Assembly-Final.fasta` (the assembly graph's contigs) and `Assembly-Pseudo.fasta` (the pseudo-assembly:
-  two haplotype sequences per chromosome where the graph allows). The workflow scores the pseudo-assembly when the
-  parameter set lists `--create-pseudo-assembly`.
+  two haplotype sequences per chromosome where the graph allows). For a parameter set that lists
+  `--create-pseudo-assembly`, the workflow also writes the pseudo-assembly's graph without sequences
+  (`Assembly-Pseudo-NoSequence.gfa`, small enough for Bandage).
+- shasta2 numbers the anchors by their place in the JSON; `anchors/<qual>/mac<N>/AnchorsFromJson.csv` turns those
+  numbers, as they appear in `AssemblyDetails-Final.csv` and the GFAs, back into anchor names.
 
-## Scoring
+## Anchor funnel
 
-`scripts/alignment_chain.sh` aligns each assembly to the HG002 Q100 v1.1 assembly (both haplotypes):
-
-1. `minimap2 -cx asm10 --eqx --cs` to a PAF, then analyzePaf statistics;
-2. `minimap2 -ax asm10` to a sorted, indexed BAM;
-3. the PAF clipped to leave out cenSat (`scripts/metrics/clip_censats_from_paf.py`), and analyzePaf on it;
-4. lassen.
-
-`scripts/metrics/paf_metrics.py` then scores the assembly against a fixed truth: both haplotypes of the chromosome
-minus cenSat ± 30 kb, so every assembly has the same denominator.
-
-| Metric | Definition |
-|---|---|
-| covered bp | union of the reference spans of the kept contigs, inside the mask. A contig is scored by its best alignment and kept if that alignment has MAPQ ≥ 1 and at most 1% mismatches (Q20) |
-| uncovered bp | truth bp − covered bp |
-| mismatches, ins bp, del bp | from the alignment's `cs` tag, counted inside the mask |
-| QV | phred of (mismatches + ins bp + del bp + uncovered bp) / truth bp |
-| aligned phased NG50 | NG50 of the contigs' aligned reference spans inside the mask |
-
-`uncovered.bed`, `mismatches.bed` and `indels.bed` list each counted error; both BED scripts check their totals
-against `metrics.tsv` before they finish. Insertions are 1 bp markers at the insertion point, so sum their `len`
-column, not their widths. `funnel/` counts homozygous and heterozygous sites at each filter stage, and
-`summary.tsv` joins those counts to the metrics, one row per assembly, to show whether a setting scored worse
-because it dropped het anchors.
+`funnel/<qual>__mac<N>.tsv` counts the homozygous and heterozygous sites left after each filter stage (raw,
+VNTR-pruned, quality, coverage), and `funnel/anchor_funnel.png` plots them per anchor set. Anchor totals can look
+healthy while the het sites that phase the assembly have been filtered away.
 
 ## How the sweep shares work
 
@@ -287,7 +271,6 @@ below).
 | quality and coverage filters | 22 | 2.6 min | 10.5 GB |
 | conversion to shasta2 format | 22 | 2 min | 10.3 GB |
 | shasta2, 16 threads | 22 | 19 min | 30 GB |
-| alignment and scoring, 8 threads | 22 | 30 min | 21 GB |
 
 The rules' memory requests are sized for the largest runs on our cluster (shasta2 asks for 400 GB). Lower them with
 `--set-resources`, e.g. `--set-resources shasta2_assembly:mem_mb=64000`, if your nodes are smaller. Every job writes
@@ -307,9 +290,12 @@ its run time and peak memory to `benchmarks/`.
 ## Known limitations
 
 - **Pin offsets are fixed after the call** ([Pin offsets](#pin-offsets)), until vg call writes junctions itself.
-- **chrX and chrY are not scored**: the scoring needs both haplotypes of a chromosome.
-- **Centromeres are not scored**: cenSat ± 30 kb is masked.
 - **shasta2 325b9ac is not deterministic across runs**: on identical anchors, reruns can differ in contig names and
   order, and occasionally in sequence. Compare an assembly's evaluations only with evaluations of the same files.
 - **Cluster specifics**: SLURM and Snakemake 7 (`--cluster`); partition names default to `short`, `medium`, `long`
   and `gpu` (set `partitions:` for yours).
+
+## Evaluation
+
+The workflow stops at the assemblies. Evaluating them is a separate, optional step, not part of this workflow; they
+can be evaluated with GQC.

@@ -3,10 +3,9 @@
 A Snakemake workflow that assembles a diploid genome from ONT reads with help from a human pangenome. `vg call`
 genotypes the reads against a haplotype-sampled pangenome graph and writes **anchors**: groups of read positions
 that sit at the same place on the same haplotype. [shasta2](https://github.com/paoloshasta/shasta2) assembles from
-those anchors instead of finding its own. The workflow runs everything from the vg call to scored assemblies, one
-assembly per chromosome, and can sweep the settings of any step.
-
-It is developed on HG002, so each assembly is also aligned to the HG002 Q100 v1.1 assembly and scored.
+those anchors instead of finding its own. The workflow runs everything from the vg call to the assemblies, one
+assembly per chromosome, and can sweep the settings of any step. It is developed on HG002 and stops at the
+assemblies; evaluating them is a separate step ([Evaluation](#evaluation)).
 
 > **Branches.** `master` is the vg call workflow (November 2026 on). The earlier workflow, which built anchors with
 > [vg_anchors](https://github.com/shlokanegi/vg_anchors), is on branch
@@ -24,7 +23,6 @@ It is developed on HG002, so each assembly is also aligned to the HG002 Q100 v1.
  5  quality filter            GQN ≥ 0.3 and reliability ≥ 8; fill anchors kept
  6  coverage filter           anchors with ≥ 10 reads ("cov 10")
  7  shasta2                   assembly from the external anchors: Assembly-Final and Assembly-Pseudo
- 8  scoring                   align to HG002 v1.1: QV, uncovered bp, mismatches, indels, NG50, error BEDs, lassen
 ```
 
 Steps 4 to 7 are sweep axes. Give several values for any of them and every combination is assembled, with each
@@ -54,10 +52,8 @@ current PGA assemblies; [CHANGELOG.md](CHANGELOG.md) lists every tool version wi
 - shasta2 built from [our fork](https://github.com/shlokanegi/shasta2/tree/pga-325b9ac) at the commit in
   [CHANGELOG.md](CHANGELOG.md) ([docs/DETAILS.md](docs/DETAILS.md#build)), and Singularity (or Apptainer) for the
   anchor-conversion image ([`containers/shasta2-convert/`](containers/shasta2-convert/)).
-- samtools, minimap2, [lassen](https://github.com/paoloshasta/lassen) and analyzePaf (a PAF statistics program from
-  the shasta2 developers, not included here) for scoring.
-- Reference data: the HG002 Q100 v1.1 assembly and its cenSat annotation (scoring); the CHM13 v2.0 cenSat
-  annotation and the GIAB v3.6 CHM13 genome stratifications (VNTR pruning).
+- samtools.
+- For VNTR pruning: the CHM13 v2.0 cenSat annotation and the GIAB v3.6 CHM13 genome stratifications.
 
 Memory: the whole-genome vg call peaks at 158 GB (41 min on 64 threads, then about 30 min to move its pins); per
 chromosome, shasta2 stays under 30 GB and VNTR detection under 80 GB.
@@ -109,25 +105,21 @@ results/<run_name>/<chrom>/<anchor set>/asm/<quality filter>/mac<N>/<shasta2 set
 <vgcall_dir>/<set>/chroms/            per-chromosome anchors, VCF and reads
 results/<run_name>/<chrom>/<set>/
   anchors/raw/, anchors/<qual>/mac<N>/            the anchors at each filter stage (JSON + metadata)
+      mac<N>/AnchorsFromJson.csv                  shasta2's anchor ids -> anchor names
   vntr/                                           VNTR clusters and drop lists
   asm/<qual>/mac<N>/<shasta2 set>/ShastaRun/      Assembly-Final.fasta, Assembly-Pseudo.fasta, GFAs
-  aln/<qual>/mac<N>/<shasta2 set>/raw/            alignment to HG002 v1.1 (PAF, BAM, analyzePaf, lassen)
-      metrics/metrics.tsv                         QV, uncovered bp, mismatches, ins/del bp, NG50, contigs
-      metrics/{uncovered,mismatches,indels}.bed   where each counted error is
-  aln/.../pseudo/                                 the same for Assembly-Pseudo (parameter sets with --create-pseudo-assembly)
   funnel/                                         homozygous and heterozygous site counts at each filter stage
-results/<run_name>/summary.tsv                    one row per assembly: settings, metrics and anchor funnel
 logs/, benchmarks/                                each job's log, and its run time and peak memory
 ```
 
-Scoring leaves out cenSat regions ± 30 kb. It needs both haplotypes of a chromosome, so chrX and chrY (one copy
-each in HG002) are not scored. Haplotype-aware evaluation (GQC) is run separately and is not part of this
-workflow.
+## Evaluation
+
+Evaluation is not part of this workflow, and is optional. The assemblies can be evaluated with GQC.
 
 ## Documentation
 
-- [docs/DETAILS.md](docs/DETAILS.md): inputs, each step and why it is there, our shasta2 changes, scoring,
-  resources and known limitations.
+- [docs/DETAILS.md](docs/DETAILS.md): inputs, each step and why it is there, our shasta2 changes, resources and
+  known limitations.
 - [CHANGELOG.md](CHANGELOG.md): what changed, when, and the exact version of every tool, with links.
 
 ## License

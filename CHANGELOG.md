@@ -50,6 +50,24 @@ between the call and the rest of the workflow.
 - `submit_workflow.sh` runs Snakemake with `--rerun-triggers mtime`, as our own launchers do: an edit to the
   workflow no longer reruns finished jobs whose command changed (with Snakemake's default it would redo vg calls).
 
+### Evaluation removed: the workflow stops at the assemblies
+
+Assemblies are now evaluated with GQC, which compares them with the truth more precisely than the workflow's own
+scores, and the workflow is meant to assemble any genome, with or without a truth to compare against. So everything
+that needed the HG002 truth is gone; evaluation is a separate, optional step.
+
+- Removed rules: `align_assembly` (minimap2 to HG002 v1.1, analyzePaf, BAM, lassen), `metrics`, `uncovered_bed`,
+  `error_beds` and their `_pseudo` copies, `anchors_to_ref` (anchors placed on HG002), `contig_censat_csv`
+  (Bandage colours by cenSat), and `summary`.
+- Removed scripts: `alignment_chain.sh`, `metrics/paf_metrics.py`, `metrics/emit_uncovered_bed.py`,
+  `metrics/emit_error_beds.py`, `metrics/clip_censats_from_paf.py`, `aggregate_summary.py`,
+  `anchors_to_ref_bed_for_shasta2.py`, `contig_censat_bandage_csv.py`.
+- Removed keys: `reference`, `fai`, `censat_bed`, `asm_preset`, `minimap2`, `analyze_paf`, `lassen`, `metrics` and
+  their `scripts:` entries. `sample` now only names the sample for `vg call -s`.
+- `rule all` asks for each assembly (`Assembly-Final.fasta`), its `AnchorsFromJson.csv`, the pseudo-assembly's
+  graph without sequences for sets with `--create-pseudo-assembly`, and the anchor funnels.
+- minimap2, lassen and analyzePaf are no longer used.
+
 ## 2026-11-27: the vg call workflow on master
 
 The workflow that builds anchors with `vg call` replaces the vg-anchors workflow on `master`. The vg-anchors workflow
