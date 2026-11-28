@@ -43,7 +43,7 @@ snakemake \
     --keep-incomplete \
     --printshellcmds \
     --use-singularity \
-    --singularity-args "-B /private/groups/,/data"
+    --singularity-args "-B /private/groups/,/data,/private/groups/migalab/shnegi/vg_anchors_project/test_shasta2/shasta2.so:/workspace/shasta2.so,/private/groups/migalab/shnegi/vg_anchors_project/test_shasta2/Assemble.py:/workspace/Assemble.py,/private/groups/migalab/shnegi/vg_anchors_project/test_shasta2/libtheseus.so:/workspace/libtheseus.so"
 
 exit_code=$?
 echo "Snakemake workflow completed at $(date) with exit code $exit_code"

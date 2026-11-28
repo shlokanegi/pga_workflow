@@ -117,6 +117,9 @@ else:
 			# Stitching assemblies
 			if config.get('STITCH_CHUNKS_PER_CHROMOSOME', False):
 				include: "rules_Snakefile_parallel/stitching_assemblies.smk"
+			# Per-chromosome combined shasta2-external assembly
+			if config.get('COMBINE_ANCHORS_PER_CHROMOSOME', False):
+				include: "rules_Snakefile_parallel/pga_combine_per_chrom.smk"
 			# Haplotype-phased assemblies with GFAse
 			if config.get('RUN_GFASE', False):
 				include: "rules_Snakefile_parallel/gfase.smk"
@@ -132,6 +135,10 @@ else:
 				include: "rules_Snakefile_parallel/benchmarking/sv_comparison.smk"
 				if config.get("RUN_SVEVAL", False):
 					include: "rules_Snakefile_parallel/benchmarking/sv_comparison_sveval.smk"
+				# Per-chromosome SV benchmarking of the combine-per-chrom shasta2 assemblies
+				# (needs the hapdiff + truth-set infra above, i.e. RUN_HAPDIFF).
+				if config.get("RUN_PERCHROM_SV_BENCHMARKING", False) and config.get("COMBINE_ANCHORS_PER_CHROMOSOME", False) and RUN_HAPDIFF:
+					include: "rules_Snakefile_parallel/pga_sv_benchmark_per_chrom.smk"
 			if RUN_DIPCALL:
 				include: "rules_Snakefile_parallel/small_variants.smk"
 				include: "rules_Snakefile_parallel/benchmarking/small_vars_comparison.smk"
@@ -175,11 +182,13 @@ rule align_reads_to_linear_reference:
             alignment_bam = "results_hs/alignment_{reference}/{sample_id}/{sample_id}_to_{reference}_minimap.bam",
             alignment_bam_idx = "results_hs/alignment_{reference}/{sample_id}/{sample_id}_to_{reference}_minimap.bam.bai"
         input:
-            fastq=get_ont_r10_fastq,
+            # FASTQ (ONT) or the BAM-converted FASTQ (HiFi) -- minimap2 cannot read a BAM.
+            fastq=get_reads_fastq,
             reference_path=get_reference_path(),
         params:
             reference=get_reference_name(),
-            mapMode="map-ont",
+            # map-hifi for PacBio HiFi, map-ont for ONT
+            mapMode=get_minimap2_read_preset(),
             kmerSize=config["MINIMAP"]["kmerSize"],
             minibatchSize=config["MINIMAP"]["minibatchSize"],
             mdString=config["MINIMAP"]["mdString"],
@@ -199,10 +208,12 @@ rule align_reads_to_hg002_reference:
 		alignment_bam = "results_hs/alignment_hg002v1_1/{sample_id}/{sample_id}_to_HG002_minimap.bam",
 		alignment_bam_idx = "results_hs/alignment_hg002v1_1/{sample_id}/{sample_id}_to_HG002_minimap.bam.bai"
 	input:
-		fastq=get_ont_r10_fastq,
+		# FASTQ (ONT) or the BAM-converted FASTQ (HiFi) -- minimap2 cannot read a BAM.
+		fastq=get_reads_fastq,
 		reference_path=config["HG002v1_1_ref"]
 	params:
-		mapMode="map-ont",
+		# map-hifi for PacBio HiFi, map-ont for ONT
+		mapMode=get_minimap2_read_preset(),
 		kmerSize=config["MINIMAP"]["kmerSize"],
 		minibatchSize=config["MINIMAP"]["minibatchSize"],
 		mdString=config["MINIMAP"]["mdString"],

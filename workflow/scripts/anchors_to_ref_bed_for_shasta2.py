@@ -12,8 +12,9 @@ Inputs:
     The PAF query names are SegmentId values (no chunk prefix), so the contig column in
     the output TSV equals SegmentId.
   - --anchor-length: anchor length in bp (e.g. 2). Required, since it isn't in the CSV.
-  - Optional --anchors-from-json:   AnchorsFromJson.csv (snarl-path mapping). If given,
-    snarl_path is filled in; otherwise it's "." in the TSV.
+  - Optional --anchors-from-json + --anchor-snarl-tsv: together map each shasta anchor id
+    to a numeric snarl_id (anchor id -> node-path -> snarl_id). If given, the snarl_id column
+    and BED label's snarl= field are filled in; otherwise they are "." / "-".
 
 Outputs:
   - TSV with one row per anchor INSTANCE on its contig (each step contributes two anchor
@@ -30,6 +31,7 @@ encodes anchors as bounding pairs of a step, so the offsets are derived here.
 """
 
 import argparse
+import bisect
 import csv
 import os
 import re
@@ -55,15 +57,36 @@ def parse_anchors_from_json(path):
     return mapping
 
 
+def parse_anchor_snarl_ids(path):
+    """Map anchor node-path -> numeric snarl_id from a vg-anchors sizes TSV
+    (subgraph.anchors.json.subgraph.sizes.extended.tsv), which has columns
+    'Anchor_path' (e.g. '>115641903>115641906>115641907') and 'snarl_id' (an int)."""
+    mapping = {}
+    with open(path) as f:
+        reader = csv.DictReader(f, delimiter="\t")
+        for row in reader:
+            ap = (row.get("Anchor_path") or "").strip()
+            sid = (row.get("snarl_id") or "").strip()
+            if ap and sid:
+                mapping[ap] = sid
+    return mapping
+
+
 def parse_cigar(cigar_str):
     return [(int(m.group(1)), m.group(2))
             for m in re.finditer(r"(\d+)([MIDNSHP=X])", cigar_str)]
 
 
-def build_contig_to_ref_blocks(cigar_ops, ref_start):
-    """Walk CIGAR; emit (q_start, q_end, r_start, r_end) for each match-like block."""
+def build_contig_to_ref_blocks(cigar_ops, ref_start, q_offset):
+    """Walk CIGAR; emit (q_start, q_end, r_start, r_end) for each match-like block.
+
+    q coordinates are base indices in the orientation the alignment reads the query: the forward
+    query for '+', its reverse complement for '-'. minimap2's cg:Z: CIGAR covers only the aligned
+    part of the query, so the walk starts at q_offset = query_start ('+') or query_len - query_end
+    ('-'), not at 0 (starting at 0 shifted every anchor on an alignment that begins inside its contig).
+    """
     blocks = []
-    q_pos = 0
+    q_pos = q_offset
     r_pos = ref_start
     for length, op in cigar_ops:
         if op in ("M", "=", "X"):
@@ -80,15 +103,30 @@ def build_contig_to_ref_blocks(cigar_ops, ref_start):
     return blocks
 
 
-def project_to_ref(blocks, contig_pos, strand, query_len):
-    """contig_pos is 0-based on the query. For '-' alignments, mirror to PAF's query
-    orientation (PAF's blocks are built relative to the query as written, i.e. forward)."""
-    if strand == "-":
-        contig_pos = query_len - contig_pos
+def project_base(blocks, contig_base, strand, query_len, qstarts=None):
+    """Reference base aligned to the query BASE contig_base (0-based, forward query), or None if that
+    base is in an insertion or outside the alignment. For '-' the base's index on the reverse
+    complement is query_len - 1 - contig_base."""
+    q = contig_base if strand == "+" else query_len - 1 - contig_base
+    if qstarts is not None:   # blocks are in increasing q order: binary search instead of a linear scan
+        i = bisect.bisect_right(qstarts, q) - 1
+        return blocks[i][2] + (q - blocks[i][0]) if i >= 0 and q < blocks[i][1] else None
     for q_start, q_end, r_start, r_end in blocks:
-        if q_start <= contig_pos < q_end:
-            return r_start + (contig_pos - q_start)
+        if q_start <= q < q_end:
+            return r_start + (q - q_start)
     return None
+
+
+def project_interval(blocks, contig_start, contig_end, strand, query_len, qstarts=None):
+    """Project the contig interval [contig_start, contig_end) through its first and last BASE, so an
+    anchor on a contig's first or last base projects too (projecting the exclusive end coordinate
+    as if it were a base failed exactly there). -> (ref_start, ref_end) half-open, or None."""
+    last = contig_end - 1 if contig_end > contig_start else contig_start
+    r_a = project_base(blocks, contig_start, strand, query_len, qstarts)
+    r_b = project_base(blocks, last, strand, query_len, qstarts)
+    if r_a is None or r_b is None:
+        return None
+    return min(r_a, r_b), max(r_a, r_b) + 1
 
 
 def parse_paf(paf_path):
@@ -127,7 +165,8 @@ def parse_paf(paf_path):
                 "query_end": query_end,
                 "mapq": mapq,
                 "tp": tp,
-                "blocks": build_contig_to_ref_blocks(parse_cigar(cigar), ref_start),
+                "blocks": build_contig_to_ref_blocks(parse_cigar(cigar), ref_start,
+                                                     query_start if strand == "+" else query_len - query_end),
             })
     return alignments
 
@@ -300,7 +339,15 @@ def main():
     ap.add_argument("--anchor-length", required=True, type=int,
                     help="Anchor length in bp (e.g. 2). Not stored in AssemblyDetails-Final.csv.")
     ap.add_argument("--anchors-from-json", default=None,
-                    help="(optional) AnchorsFromJson.csv to attach snarl_path to each anchor.")
+                    help="(optional) AnchorsFromJson.csv mapping shasta anchor id -> anchor "
+                         "node-path; combined with --anchor-snarl-tsv to attach the numeric "
+                         "snarl_id to each anchor.")
+    ap.add_argument("--anchor-snarl-tsv", default=None,
+                    help="(optional) vg-anchors sizes TSV "
+                         "(subgraph.anchors.json.subgraph.sizes.extended.tsv) mapping "
+                         "Anchor_path -> numeric snarl_id. Requires --anchors-from-json to "
+                         "connect shasta anchor ids to paths; fills the snarl_id column and "
+                         "the BED label's snarl= field with the numeric id.")
     ap.add_argument("--chunk-id", default=".",
                     help="Label for the 'chunk' TSV column (default '.').")
     ap.add_argument("--out-tsv", required=True)
@@ -329,10 +376,21 @@ def main():
     if args.anchors_from_json:
         if not os.path.exists(args.anchors_from_json):
             print(f"warning: --anchors-from-json {args.anchors_from_json} does not exist; "
-                  "snarl_path column will be '.'", file=sys.stderr)
+                  "snarl_id column will be '.'", file=sys.stderr)
         else:
             anchor_to_snarl = parse_anchors_from_json(args.anchors_from_json)
             print(f"  Loaded {len(anchor_to_snarl)} anchor->snarl mappings", file=sys.stderr)
+
+    # anchor node-path -> numeric snarl_id (optional). Combined with anchor_to_snarl
+    # (anchor_id -> path) this yields anchor_id -> numeric snarl_id for the BED label.
+    path_to_snarl_id = {}
+    if args.anchor_snarl_tsv:
+        if not os.path.exists(args.anchor_snarl_tsv):
+            print(f"warning: --anchor-snarl-tsv {args.anchor_snarl_tsv} does not exist; "
+                  "snarl_id column will be '.'", file=sys.stderr)
+        else:
+            path_to_snarl_id = parse_anchor_snarl_ids(args.anchor_snarl_tsv)
+            print(f"  Loaded {len(path_to_snarl_id)} path->snarl_id mappings", file=sys.stderr)
 
     print(f"Parsing AssemblyDetails-Final.csv: {args.assembly_details}", file=sys.stderr)
     anchors = parse_assembly_details(args.assembly_details, args.anchor_length)
@@ -346,10 +404,18 @@ def main():
 
     for anc in anchors:
         snarl_path = anchor_to_snarl.get(anc["anchor_id"], "")
+        snarl_id = path_to_snarl_id.get(snarl_path, "")
+        # snarl_id is only ever non-empty when --anchor-snarl-tsv (a vg-anchors-only file:
+        # node-path -> numeric snarl_id) is ALSO given. Callers with no such file -- every
+        # vg-call caller, which has no numeric snarl_id at all -- got an always-empty snarl_id
+        # column and the already-resolved anchor NAME (snarl_path, from --anchors-from-json
+        # alone) was silently discarded. anchor_name carries it regardless, so a caller with
+        # only --anchors-from-json (no --anchor-snarl-tsv) still gets a usable identifier.
+        anchor_name = snarl_path
         alns = paf_alignments.get(anc["contig"], [])
         if not alns:
             stats["unmapped_no_aln"] += 1
-            all_records.append({**anc, "snarl_path": snarl_path,
+            all_records.append({**anc, "snarl_id": snarl_id, "anchor_name": anchor_name,
                                 "ref_chrom": ".", "ref_start": ".", "ref_end": ".",
                                 "aln_strand": ".", "aln_type": ".", "mapq": "."})
             continue
@@ -359,14 +425,14 @@ def main():
             # Skip alignments that don't cover this anchor's contig span.
             if anc["contig_start"] < aln["query_start"] or anc["contig_end"] > aln["query_end"]:
                 continue
-            r_a = project_to_ref(aln["blocks"], anc["contig_start"], aln["strand"], aln["query_len"])
-            r_b = project_to_ref(aln["blocks"], anc["contig_end"], aln["strand"], aln["query_len"])
-            if r_a is None or r_b is None:
+            proj = project_interval(aln["blocks"], anc["contig_start"], anc["contig_end"], aln["strand"], aln["query_len"],
+                                    aln.setdefault("qstarts", [b[0] for b in aln["blocks"]]))
+            if proj is None:
                 continue
             any_mapped = True
-            r_start, r_end = sorted((r_a, r_b))
+            r_start, r_end = proj
             all_records.append({
-                **anc, "snarl_path": snarl_path,
+                **anc, "snarl_id": snarl_id, "anchor_name": anchor_name,
                 "ref_chrom": aln["ref_chrom"],
                 "ref_start": r_start,
                 "ref_end": r_end,
@@ -376,7 +442,7 @@ def main():
             })
         if not any_mapped:
             stats["unmapped_outside_cigar"] += 1
-            all_records.append({**anc, "snarl_path": snarl_path,
+            all_records.append({**anc, "snarl_id": snarl_id, "anchor_name": anchor_name,
                                 "ref_chrom": ".", "ref_start": ".", "ref_end": ".",
                                 "aln_strand": ".", "aln_type": ".", "mapq": "."})
         else:
@@ -406,11 +472,12 @@ def main():
     os.makedirs(os.path.dirname(args.out_bed) or ".", exist_ok=True)
 
     tsv_header = [
-        "chunk", "contig", "anchor_id_raw", "snarl_path",
+        "chunk", "contig", "anchor_id_raw", "snarl_id",
         "contig_start", "contig_end",
         "step_in", "step_out", "cov_in", "cov_out", "length_in", "length_out",
         "ref_chrom", "ref_start", "ref_end",
         "aln_strand", "aln_type", "mapq",
+        "anchor_name",  # appended, not inserted: existing column positions/counts are unchanged
     ]
 
     # For BED colouring: mark the highest-mapq projection of each (contig, anchor_id_raw,
@@ -442,13 +509,14 @@ def main():
                 n_primary_kept += 1
 
             tsv_f.write("\t".join(str(x) for x in [
-                args.chunk_id, rec["contig"], rec["anchor_id_raw"], rec["snarl_path"],
+                args.chunk_id, rec["contig"], rec["anchor_id_raw"], rec["snarl_id"],
                 rec["contig_start"], rec["contig_end"],
                 rec["step_in"], rec["step_out"],
                 rec["cov_in"], rec["cov_out"],
                 rec["length_in"], rec["length_out"],
                 rec["ref_chrom"], rec["ref_start"], rec["ref_end"],
                 rec["aln_strand"], rec["aln_type"], rec["mapq"],
+                rec["anchor_name"],
             ]) + "\n")
 
             if is_mapped:
@@ -463,7 +531,14 @@ def main():
                 s_out = rec["step_out"] if rec["step_out"] != "" else "-"
                 c_in  = rec["cov_in"]   if rec["cov_in"]   != "" else "-"
                 c_out = rec["cov_out"]  if rec["cov_out"]  != "" else "-"
-                label = (f"{rec['anchor_id_raw']}|{rec['contig']}|"
+                # snarl = the numeric snarl_id the anchor belongs to (from the vg-anchors
+                # sizes TSV via --anchor-snarl-tsv). "-" when there is no mapping (e.g.
+                # shasta2-default, which has no vg-anchors snarls).
+                snarl = rec["snarl_id"] if rec["snarl_id"] not in ("", ".") else "-"
+                # anchor_name is the resolved --anchors-from-json name/path directly (e.g. a
+                # vg-call snarl@slot@node string); "-" when no --anchors-from-json was given.
+                aname = rec["anchor_name"] if rec["anchor_name"] not in ("", ".") else "-"
+                label = (f"{rec['anchor_id_raw']}|{rec['contig']}|snarl={snarl}|name={aname}|"
                          f"step{s_in}->{s_out}|cov={c_in}->{c_out}|{rec['aln_type']}")
                 bed_f.write("\t".join(str(x) for x in [
                     rec["ref_chrom"], rec["ref_start"], rec["ref_end"],

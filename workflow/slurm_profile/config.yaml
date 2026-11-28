@@ -6,17 +6,29 @@ jobs: 500
 resources:
   - query_slots=10  # hard cap: at most 10 query jobs in flight across all groups
   # - shasta_slots=24
-  - cores=384 # Total cores available across all jobs (half node: 128 cores)
+  - cores=256 # Total cores available across all jobs (half node: 128 cores)
   # - mem_mb=512000  # Total memory available across all jobs (1TB = 1,000,000 MB)
   # - mem_mb=1024000  # Total memory available across all jobs (1TB = 1,000,000 MB)
   - mem_mb=2100000  # Total memory available across all jobs (1TB = 1,000,000 MB)
+# Only re-run a job when an input is newer than its output (classic Make semantics).
+# Without this, Snakemake's default triggers ALSO include {code, params, input, software-env},
+# so editing any rule's shell/params or a `container:` directive marks every affected job
+# (and everything downstream) for rerun -- e.g. switching minimap2 versions re-aligned all
+# chromosomes. mtime-only keeps existing assemblies/alignments frozen while still building
+# genuinely-missing outputs. TRADEOFF: after a *meaningful* code/logic change, force it with
+#   --forcerun <rule>   or   --rerun-triggers mtime,code,input,params,software-env
+rerun-triggers:
+  - mtime
 restart-times: 0
 # max-jobs-per-second: 10
 max-status-checks-per-second: 1
 local-cores: 1
 latency-wait: 5
 use-singularity: true
-singularity-args: "-B /private/groups/,/data"
+# The three -B file binds overlay the up-to-date shasta2 module/Assemble.py/libtheseus
+# (built at commit 62f55d8) over /workspace inside the shasta2 container, since the
+# published image can lag behind the host build. Remove once the container image is current.
+singularity-args: "-B /private/groups/,/data,/private/groups/migalab/shnegi/vg_anchors_project/test_shasta2/shasta2.so:/workspace/shasta2.so,/private/groups/migalab/shnegi/vg_anchors_project/test_shasta2/Assemble.py:/workspace/Assemble.py,/private/groups/migalab/shnegi/vg_anchors_project/test_shasta2/libtheseus.so:/workspace/libtheseus.so"
 printshellcmds: true
 keep-going: True
 rerun-incomplete: True

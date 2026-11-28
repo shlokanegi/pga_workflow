@@ -16,7 +16,9 @@ def get_final_targets(wildcards=None):
     # outputs.extend(expand("results/reads/{sample_id}.fasta", sample_id=SAMPLE_IDS))
     outputs.extend(expand("results_hs/alignment_{reference}/{sample_id}/{sample_id}_to_{reference}_minimap.bam", sample_id=SAMPLE_IDS, reference=reference_name))
     if config.get("RUN_SNIFFLES"):
-        outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/SV_callers/sniffles/sniffles_{reference}{trf_wc}/sniffles.sniffles.vcf", sample_id=SAMPLE_IDS, k=K, ds=ds, reference=reference_name, trf_wc=trf_wc))
+        # sniffles is a ds-independent whole-genome baseline (read-based, no haplotype-sampled graph)
+        # -> keep it under hs-{k} (no ds), like hifiasm, so diploid_sampling runs reuse the one copy.
+        outputs.extend(expand("results_hs/hs-{k}/{sample_id}/SV_callers/sniffles/sniffles_{reference}{trf_wc}/sniffles.sniffles.vcf", sample_id=SAMPLE_IDS, k=K, reference=reference_name, trf_wc=trf_wc))
     if config.get("RUN_CUTESV"):
         outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/SV_callers/cuteSV/cuteSV_{reference}/cuteSV.vcf", sample_id=SAMPLE_IDS, k=K, ds=ds, reference=reference_name))
 
@@ -139,25 +141,28 @@ def get_final_targets(wildcards=None):
         outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/shasta2/ShastaRun_{shasta2_params}/Assembly.fasta", sample_id=SAMPLE_IDS, k=K, ds=ds, shasta2_params=construct_shasta2_params_str_from_config()))
 
     if config.get("RUN_SHASTA0"):
-        outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/shasta0/ShastaRun/Assembly.fasta", sample_id=SAMPLE_IDS, k=K, ds=ds))
-        outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/shasta0/ShastaRun/reads_to_shasta0_assembly.bam", sample_id=SAMPLE_IDS, k=K, ds=ds))
-        outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/shasta0/hapdup/hapdup_phased_1.fasta", sample_id=SAMPLE_IDS, k=K, ds=ds))
-        outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/shasta0/hapdup/hapdup_phased_2.fasta", sample_id=SAMPLE_IDS, k=K, ds=ds))
-        outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/shasta0/hapdup/hapdup_dual_assembly.fasta", sample_id=SAMPLE_IDS, k=K, ds=ds))
-        outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/shasta0/hapdup/hapdup_phased_assembly.fasta", sample_id=SAMPLE_IDS, k=K, ds=ds))
-        outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/shasta0/assembly_alignment/hapdup_phased_assembly_to_hg002.paf", sample_id=SAMPLE_IDS, k=K, ds=ds))
-        outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/shasta0/assembly_alignment/hapdup_phased_assembly_to_hg002.paf_analysepaf_stats.tsv", sample_id=SAMPLE_IDS, k=K, ds=ds))
-        outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/shasta0/assembly_alignment/hapdup_dual_assembly_to_hg002.paf", sample_id=SAMPLE_IDS, k=K, ds=ds))
-        outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/shasta0/assembly_alignment/hapdup_dual_assembly_to_hg002.paf_analysepaf_stats.tsv", sample_id=SAMPLE_IDS, k=K, ds=ds))
-        outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/shasta0/assembly_alignment/hapdup_dual_assembly_to_hg002.paf_censat_clipped.paf_analysepaf_stats.tsv", sample_id=SAMPLE_IDS, k=K, ds=ds))
-        outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/shasta0/assembly_alignment/hapdup_phased_assembly_to_hg002.paf_censat_clipped.paf_analysepaf_stats.tsv", sample_id=SAMPLE_IDS, k=K, ds=ds))
+        # shasta0 + hapdup is a ds-independent whole-genome baseline (de-novo from raw reads, no
+        # haplotype-sampled graph) -> keep it under hs-{k} (no ds), like hifiasm, so diploid_sampling
+        # runs reuse the single copy instead of re-running the whole assembly under hs-{k}ds.
+        outputs.extend(expand("results_hs/hs-{k}/{sample_id}/shasta0/ShastaRun/Assembly.fasta", sample_id=SAMPLE_IDS, k=K))
+        outputs.extend(expand("results_hs/hs-{k}/{sample_id}/shasta0/ShastaRun/reads_to_shasta0_assembly.bam", sample_id=SAMPLE_IDS, k=K))
+        outputs.extend(expand("results_hs/hs-{k}/{sample_id}/shasta0/hapdup/hapdup_phased_1.fasta", sample_id=SAMPLE_IDS, k=K))
+        outputs.extend(expand("results_hs/hs-{k}/{sample_id}/shasta0/hapdup/hapdup_phased_2.fasta", sample_id=SAMPLE_IDS, k=K))
+        outputs.extend(expand("results_hs/hs-{k}/{sample_id}/shasta0/hapdup/hapdup_dual_assembly.fasta", sample_id=SAMPLE_IDS, k=K))
+        outputs.extend(expand("results_hs/hs-{k}/{sample_id}/shasta0/hapdup/hapdup_phased_assembly.fasta", sample_id=SAMPLE_IDS, k=K))
+        outputs.extend(expand("results_hs/hs-{k}/{sample_id}/shasta0/assembly_alignment/hapdup_phased_assembly_to_hg002.paf", sample_id=SAMPLE_IDS, k=K))
+        outputs.extend(expand("results_hs/hs-{k}/{sample_id}/shasta0/assembly_alignment/hapdup_phased_assembly_to_hg002.paf_analysepaf_stats.tsv", sample_id=SAMPLE_IDS, k=K))
+        outputs.extend(expand("results_hs/hs-{k}/{sample_id}/shasta0/assembly_alignment/hapdup_dual_assembly_to_hg002.paf", sample_id=SAMPLE_IDS, k=K))
+        outputs.extend(expand("results_hs/hs-{k}/{sample_id}/shasta0/assembly_alignment/hapdup_dual_assembly_to_hg002.paf_analysepaf_stats.tsv", sample_id=SAMPLE_IDS, k=K))
+        outputs.extend(expand("results_hs/hs-{k}/{sample_id}/shasta0/assembly_alignment/hapdup_dual_assembly_to_hg002.paf_censat_clipped.paf_analysepaf_stats.tsv", sample_id=SAMPLE_IDS, k=K))
+        outputs.extend(expand("results_hs/hs-{k}/{sample_id}/shasta0/assembly_alignment/hapdup_phased_assembly_to_hg002.paf_censat_clipped.paf_analysepaf_stats.tsv", sample_id=SAMPLE_IDS, k=K))
         if config.get("RUN_HAPDIFF"):
-            outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/shasta0/structural_variants/hapdiff_{reference}{trf_wc}/hapdiff_phased.vcf.gz", sample_id=SAMPLE_IDS, k=K, ds=ds, reference=config.get("REFERENCE"), trf_wc=trf_wc))
-            outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/shasta0/structural_variants/hapdiff_{reference}{trf_wc}/hapdiff_PGA_all_svs.tsv", sample_id=SAMPLE_IDS, k=K, ds=ds, reference=config.get("REFERENCE"), trf_wc=trf_wc))
-            outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/shasta0/structural_variants/hapdiff_{reference}{trf_wc}/hapdiff_PGA_PASS.vcf", sample_id=SAMPLE_IDS, k=K, ds=ds, reference=config.get("REFERENCE"), trf_wc=trf_wc))
+            outputs.extend(expand("results_hs/hs-{k}/{sample_id}/shasta0/structural_variants/hapdiff_{reference}{trf_wc}/hapdiff_phased.vcf.gz", sample_id=SAMPLE_IDS, k=K, reference=config.get("REFERENCE"), trf_wc=trf_wc))
+            outputs.extend(expand("results_hs/hs-{k}/{sample_id}/shasta0/structural_variants/hapdiff_{reference}{trf_wc}/hapdiff_PGA_all_svs.tsv", sample_id=SAMPLE_IDS, k=K, reference=config.get("REFERENCE"), trf_wc=trf_wc))
+            outputs.extend(expand("results_hs/hs-{k}/{sample_id}/shasta0/structural_variants/hapdiff_{reference}{trf_wc}/hapdiff_PGA_PASS.vcf", sample_id=SAMPLE_IDS, k=K, reference=config.get("REFERENCE"), trf_wc=trf_wc))
         if config.get("RUN_DIPCALL"):
-            outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/shasta0/small_variants/dipcall_{reference}/dipcall_shasta0_hapdup.dip.vcf.gz", sample_id=SAMPLE_IDS, k=K, ds=ds, reference=config.get("REFERENCE")))
-            outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/shasta0/small_variants/dipcall_{reference}/dipcall_shasta0_hapdup.norm_PASS.vcf", sample_id=SAMPLE_IDS, k=K, ds=ds, reference=config.get("REFERENCE")))
+            outputs.extend(expand("results_hs/hs-{k}/{sample_id}/shasta0/small_variants/dipcall_{reference}/dipcall_shasta0_hapdup.dip.vcf.gz", sample_id=SAMPLE_IDS, k=K, reference=config.get("REFERENCE")))
+            outputs.extend(expand("results_hs/hs-{k}/{sample_id}/shasta0/small_variants/dipcall_{reference}/dipcall_shasta0_hapdup.norm_PASS.vcf", sample_id=SAMPLE_IDS, k=K, reference=config.get("REFERENCE")))
 
 
     # chunking reads and generating subgraph
@@ -183,7 +188,12 @@ def get_final_targets(wildcards=None):
                     outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/anchors/subgraph.anchors.json.extended.jsonl", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chunk_id=_chunks))
 
                     # # Anchors for shasta2
-                    if config["RUN_SHASTA2_PER_CHUNK"]["turn_on"] and config["RUN_SHASTA2_PER_CHUNK"]["anchor_type"] == "external":
+                    # When COMBINE_ANCHORS_PER_CHROMOSOME is on, the shasta2-binary anchors
+                    # (-Names.data) are built once per CHROMOSOME from the combined JSON, not
+                    # per chunk -- so skip the per-chunk convert here.
+                    if (config["RUN_SHASTA2_PER_CHUNK"]["turn_on"]
+                            and config["RUN_SHASTA2_PER_CHUNK"]["anchor_type"] == "external"
+                            and not config.get("COMBINE_ANCHORS_PER_CHROMOSOME")):
                         outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/anchors_{anchor_length}_mac{min_anchor_coverage}_shasta2/pga_anchors_for_shasta2-Names.data", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chunk_id=_chunks))
 
                     # Reliability stats across all chunks (per-sample, not per-chunk-id)
@@ -227,7 +237,13 @@ def get_final_targets(wildcards=None):
         outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/anchors/params_run.log", sample_id=SAMPLE_IDS, k=K, region_id=REGION_ID, ds=ds))
     
     if not config.get("RUN_REGIONAL_MODE") and config.get("ASSEMBLE_CHUNKS"):
-        if not config.get("ASSEMBLE_ENTIRE_CHROMOSOME"):
+        # When COMBINE_ANCHORS_PER_CHROMOSOME is on, we DON'T assemble each chunk
+        # individually -- per-chunk work stops after anchor generation
+        # (subgraph.anchors.json.extended.jsonl, requested above). The shasta2
+        # assembly + alignment + QC all run per CHROMOSOME on the combined anchors
+        # (see the COMBINE_ANCHORS_PER_CHROMOSOME target block below), so skip this
+        # entire per-chunk assembly block in that mode.
+        if not config.get("ASSEMBLE_ENTIRE_CHROMOSOME") and not config.get("COMBINE_ANCHORS_PER_CHROMOSOME"):
             # Per-sample chunks; the checkpoint produces each sample's TSV.
             for _sid in SAMPLE_IDS:
                 checkpoints.run_chunk_point_finding.get(sample_id=_sid, k=K, ds=ds)
@@ -245,12 +261,16 @@ def get_final_targets(wildcards=None):
                     # Shasta2 assembly alignment bam and bai (with default anchors)
                     outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta2_default_assembly_alignment/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.bam", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
                     outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta2_default_assembly_alignment/{sample_id}_{region_id}_ZOOMED_shasta_to_hg002_minimap_{asm_preset}.bai", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
-                    # # lassen output (Summary.csv as marker)
-                    # outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta2_default_assembly_alignment/lassen_{asm_preset}/Summary.csv", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
+                    # anchors-to-HG002 BED/TSV (from AssemblyDetails-Final.csv; no snarl mapping for default)
+                    outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta2_default/anchor_annotations/all_anchors_{asm_preset}.sorted.bed", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
+                    # lassen output (Summary.csv as marker)
+                    outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/shasta2_default_assembly_alignment/lassen_{asm_preset}/Summary.csv", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
 
                 ## Shasta2 assembly (PGA ANCHORS)
                 elif config["RUN_SHASTA2_PER_CHUNK"]["turn_on"] and config["RUN_SHASTA2_PER_CHUNK"]["anchor_type"] == "external":
                     outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}/ShastaRun/Assembly-Final.fasta", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chunk_id=_chunks))
+                    # N50 / size stats of the final assembly GFA
+                    outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}/ShastaRun/Assembly-Final.n50.tsv", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chunk_id=_chunks))
                     # Shasta2 assembly alignment (with PGA anchors)
                     outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}_assembly_alignment/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
                     outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}_assembly_alignment/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.csv", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
@@ -259,13 +279,23 @@ def get_final_targets(wildcards=None):
                     # Shasta2 assembly alignment bam and bai (with PGA anchors)
                     outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}_assembly_alignment/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.bam", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
                     outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}_assembly_alignment/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.bai", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
-                    # # lassen output (Summary.csv as marker)
-                    # outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}_assembly_alignment/lassen_{{asm_preset}}/Summary.csv", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
+                    # lassen output (Summary.csv as marker)
+                    outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}_assembly_alignment/lassen_{{asm_preset}}/Summary.csv", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
                     # anchors-to-HG002 BED/TSV (AnchorsFromJson.csv is pulled in as a transitive dep)
                     outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}/anchor_annotations/all_anchors_{{asm_preset}}.sorted.bed", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
                     # censat clipped PAF and analysePaf stats
                     outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}_assembly_alignment/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf_censat_clipped.paf", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
                     outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}_assembly_alignment/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf_censat_clipped.paf_analysepaf_stats.tsv", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
+                    # Homopolymer-polished assembly, put through the SAME evaluation chain so the
+                    # accuracy metrics are directly comparable to the unpolished ones above.
+                    if config["RUN_SHASTA2_PER_CHUNK"].get("assembly_polishing"):
+                        outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}/ShastaRun/Assembly-Final-hppolished.fasta", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chunk_id=_chunks))
+                        outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}/ShastaRun/Assembly-Final-hppolished.edits.tsv", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chunk_id=_chunks))
+                        outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}_assembly_alignment_hppolished/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
+                        outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}_assembly_alignment_hppolished/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}_stats.tsv", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
+                        outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}_assembly_alignment_hppolished/lassen_{{asm_preset}}/Summary.csv", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
+                        outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}_assembly_alignment_hppolished/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf_censat_clipped.paf", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
+                        outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}_assembly_alignment_hppolished/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf_censat_clipped.paf_analysepaf_stats.tsv", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
                     if config["RUN_SHASTA2_PER_CHUNK"]["intermediate_assembly_stage"]:
                         outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}_assembly_alignment_{INTERMEDIATE_ASSEMBLY_STAGE}/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
                         outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}_assembly_alignment_{INTERMEDIATE_ASSEMBLY_STAGE}/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.csv", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
@@ -275,6 +305,8 @@ def get_final_targets(wildcards=None):
                         # censat clipped PAF and analysePaf stats
                         outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}_assembly_alignment_{INTERMEDIATE_ASSEMBLY_STAGE}/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf_censat_clipped.paf", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
                         outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}_assembly_alignment_{INTERMEDIATE_ASSEMBLY_STAGE}/{{sample_id}}_{{region_id}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf_censat_clipped.paf_analysepaf_stats.tsv", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
+                        # lassen output on the intermediate-stage assembly (Summary.csv as marker)
+                        outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/{{chunk_id}}/shasta2_external_a{anchor_length}_mac{min_anchor_coverage}{_SHASTA2_SUF}_assembly_alignment_{INTERMEDIATE_ASSEMBLY_STAGE}/lassen_{{asm_preset}}/Summary.csv", sample_id=_sid, k=K, region_id=REGION_ID, asm_preset=ASM_PRESET, ds=ds, chunk_id=_chunks))
                 
                 else:
                     if not config["RUN_SHASTA2_PER_CHUNK"]["turn_on"]:
@@ -300,6 +332,133 @@ def get_final_targets(wildcards=None):
             # # reliable snarl stats
             # outputs.extend(expand("results_hs/hs-{k}{ds}/{sample_id}/{region_id}/{chunk_id}/reliable_snarl_stats", sample_id=SAMPLE_IDS, k=K, region_id=REGION_ID, ds=ds, chunk_id=CHUNKS))
         
+        # Per-chromosome COMBINED shasta2-external assembly + full external downstream
+        if (config.get("COMBINE_ANCHORS_PER_CHROMOSOME")
+                and config.get("RUN_SHASTA2_PER_CHUNK", {}).get("turn_on")
+                and "external" in get_shasta2_anchor_types()):
+            _CEXT = (f"shasta2_external_a{get_anchor_length_from_vg_anchors_conf(config['VG_ANCHORS']['conf'])}"
+                     f"_mac{config['RUN_SHASTA2_PER_CHUNK']['min_anchor_coverage']}{shasta2_external_suffix(config)}")
+            for _sid in SAMPLE_IDS:
+                checkpoints.run_chunk_point_finding.get(sample_id=_sid, k=K, ds=ds)
+                for chrom in chunks_per_chromosome_for(_sid, K, ds).keys():
+                    outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CEXT}/ShastaRun/Assembly-Final.fasta", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom))
+                    # N50 / size stats of the final assembly GFA
+                    outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CEXT}/ShastaRun/Assembly-Final.n50.tsv", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom))
+                    outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CEXT}_assembly_alignment/{{sample_id}}_{{region_id}}_{{chromosome}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}_stats.tsv", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom, asm_preset=ASM_PRESET))
+                    outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CEXT}_assembly_alignment/{{sample_id}}_{{region_id}}_{{chromosome}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.bam", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom, asm_preset=ASM_PRESET))
+                    outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CEXT}_assembly_alignment/lassen_{{asm_preset}}/Summary.csv", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom, asm_preset=ASM_PRESET))
+                    outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CEXT}/anchor_annotations/all_anchors_{{asm_preset}}.sorted.bed", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom, asm_preset=ASM_PRESET))
+                    # censat-clipped PAF + analysePaf stats (parity with per-chunk external QC)
+                    outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CEXT}_assembly_alignment/{{sample_id}}_{{region_id}}_{{chromosome}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf_censat_clipped.paf", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom, asm_preset=ASM_PRESET))
+                    outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CEXT}_assembly_alignment/{{sample_id}}_{{region_id}}_{{chromosome}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf_censat_clipped.paf_analysepaf_stats.tsv", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom, asm_preset=ASM_PRESET))
+                    # Homopolymer-polished combined assembly + the SAME HG002 eval chain, under
+                    # {_CEXT}_assembly_alignment_hppolished/ (parity with the per-chunk polish targets).
+                    if config.get("RUN_SHASTA2_PER_CHUNK", {}).get("assembly_polishing"):
+                        outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CEXT}/ShastaRun/Assembly-Final-hppolished.fasta", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom))
+                        outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CEXT}/ShastaRun/Assembly-Final-hppolished.edits.tsv", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom))
+                        outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CEXT}_assembly_alignment_hppolished/{{sample_id}}_{{region_id}}_{{chromosome}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}_stats.tsv", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom, asm_preset=ASM_PRESET))
+                        outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CEXT}_assembly_alignment_hppolished/lassen_{{asm_preset}}/Summary.csv", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom, asm_preset=ASM_PRESET))
+                        outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CEXT}_assembly_alignment_hppolished/{{sample_id}}_{{region_id}}_{{chromosome}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf_censat_clipped.paf_analysepaf_stats.tsv", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom, asm_preset=ASM_PRESET))
+                    # Optional INTERMEDIATE-STAGE (e.g. "E") assembly + the same QC chain, under
+                    # {_CEXT}_assembly_alignment_{stage}/ (only when a stage is configured).
+                    if config.get("RUN_SHASTA2_PER_CHUNK", {}).get("intermediate_assembly_stage"):
+                        _stg = INTERMEDIATE_ASSEMBLY_STAGE
+                        outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CEXT}/ShastaRun/Assembly-{_stg}-Assembled.fasta", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom))
+                        outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CEXT}/ShastaRun/Assembly-{_stg}-Assembled.n50.tsv", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom))
+                        outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CEXT}_assembly_alignment_{_stg}/{{sample_id}}_{{region_id}}_{{chromosome}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}_stats.tsv", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom, asm_preset=ASM_PRESET))
+                        outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CEXT}_assembly_alignment_{_stg}/{{sample_id}}_{{region_id}}_{{chromosome}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.bam", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom, asm_preset=ASM_PRESET))
+                        outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CEXT}_assembly_alignment_{_stg}/lassen_{{asm_preset}}/Summary.csv", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom, asm_preset=ASM_PRESET))
+                        outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CEXT}_assembly_alignment_{_stg}/{{sample_id}}_{{region_id}}_{{chromosome}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf_censat_clipped.paf", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom, asm_preset=ASM_PRESET))
+                        outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CEXT}_assembly_alignment_{_stg}/{{sample_id}}_{{region_id}}_{{chromosome}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf_censat_clipped.paf_analysepaf_stats.tsv", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom, asm_preset=ASM_PRESET))
+                # COMBINED N50 pooled over ALL selected chromosomes' external GFAs (one per sample)
+                outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{_CEXT}.all_selected_chroms.n50.tsv", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds))
+
+        # Per-chromosome COMBINED shasta2-DEFAULT assembly + downstream. No anchor
+        # combine/convert (default uses shasta2's own marker anchors); only the combined
+        # per-chromosome reads are assembled. Gated by anchor_type including "default".
+        if (config.get("COMBINE_ANCHORS_PER_CHROMOSOME")
+                and config.get("RUN_SHASTA2_PER_CHUNK", {}).get("turn_on")
+                and "default" in get_shasta2_anchor_types()):
+            _CDEF = shasta2_default_dir(config)
+            for _sid in SAMPLE_IDS:
+                checkpoints.run_chunk_point_finding.get(sample_id=_sid, k=K, ds=ds)
+                for chrom in chunks_per_chromosome_for(_sid, K, ds).keys():
+                    outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CDEF}/ShastaRun/Assembly-Final.fasta", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom))
+                    # N50 / size stats of the final assembly GFA
+                    outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CDEF}/ShastaRun/Assembly-Final.n50.tsv", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom))
+                    outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CDEF}_assembly_alignment/{{sample_id}}_{{region_id}}_{{chromosome}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}_stats.tsv", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom, asm_preset=ASM_PRESET))
+                    outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CDEF}_assembly_alignment/{{sample_id}}_{{region_id}}_{{chromosome}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.bam", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom, asm_preset=ASM_PRESET))
+                    outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CDEF}_assembly_alignment/lassen_{{asm_preset}}/Summary.csv", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom, asm_preset=ASM_PRESET))
+                    # censat-clipped PAF + analysePaf stats (parity with the external QC)
+                    outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CDEF}_assembly_alignment/{{sample_id}}_{{region_id}}_{{chromosome}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf_censat_clipped.paf", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom, asm_preset=ASM_PRESET))
+                    outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{{chromosome}}/{_CDEF}_assembly_alignment/{{sample_id}}_{{region_id}}_{{chromosome}}_ZOOMED_shasta_to_hg002_minimap_{{asm_preset}}.paf_censat_clipped.paf_analysepaf_stats.tsv", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom, asm_preset=ASM_PRESET))
+                # COMBINED N50 pooled over ALL selected chromosomes' default GFAs (one per sample)
+                outputs.extend(expand(f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/combined/{_CDEF}.all_selected_chroms.n50.tsv", sample_id=_sid, k=K, region_id=REGION_ID, ds=ds))
+
+        # Per-chromosome SV benchmarking: shasta2_external + shasta2_default (PGA per-chrom
+        # assemblies, split hap1/hap2 -> hapdiff) vs hifiasm + sniffles (whole-genome VCFs
+        # re-benched per chromosome), all restricted to each chromosome via a per-chrom includebed.
+        if (config.get("RUN_PERCHROM_SV_BENCHMARKING")
+                and config.get("COMBINE_ANCHORS_PER_CHROMOSOME")
+                and config.get("RUN_HAPDIFF")
+                and config.get("WHICH_TRUTH_SET_FOR_SVS")):
+            # Gate baselines on the config that BUILDS their whole-genome VCF (must match
+            # PC_METHODS in pga_sv_benchmark_per_chrom.smk): hifiasm needs RUN_HIFIASM (its
+            # hapdiff PASS VCF producer is gated on it), sniffles needs RUN_SNIFFLES. Otherwise
+            # rule all would request targets no rule can produce (MissingInputException).
+            # The external method identifier is its params-encoded assembly-dir name (matches
+            # PC_EXT / PC_EXT_METHOD in pga_sv_benchmark_per_chrom.smk) so each mac/edge/extra_args
+            # param set gets its own benchmark dir instead of overwriting.
+            _pc_ext = (f"shasta2_external_a{get_anchor_length_from_vg_anchors_conf(config['VG_ANCHORS']['conf'])}"
+                       f"_mac{config['RUN_SHASTA2_PER_CHUNK']['min_anchor_coverage']}{shasta2_external_suffix(config)}")
+            # params-only tag (drops the "shasta2_external_" prefix) for the params-specific plots
+            _pc_ext_tag = _pc_ext[len("shasta2_external_"):]
+            _pc_methods = [_pc_ext, "shasta2_default"]
+            if config.get("RUN_HIFIASM"):
+                _pc_methods.append("hifiasm")
+            if config.get("RUN_SNIFFLES"):
+                _pc_methods.append("sniffles")
+            if config.get("RUN_SHASTA0"):
+                _pc_methods.append("shasta0_hapdup")
+            for _sid in SAMPLE_IDS:
+                checkpoints.run_chunk_point_finding.get(sample_id=_sid, k=K, ds=ds)
+                _pc_chroms = list(chunks_per_chromosome_for(_sid, K, ds).keys())
+                for chrom in _pc_chroms:
+                    for _m in _pc_methods:
+                        outputs.extend(expand(
+                            "results_hs/hs-{k}{ds}/{sample_id}/{region_id}/benchmarking_per_chrom/{chromosome}/truvari{trf_wc}/R_{reference}_T_{truth_set_name}{region_suffix}{bed_suffix}/{method}_vs_truth/summary.json",
+                            sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom, method=_m,
+                            reference=reference_name, trf_wc=trf_wc, truth_set_name=get_truth_set_label(variant_class="sv"),
+                            region_suffix=BENCHMARK_REGION_SUFFIX, bed_suffix=bed_suffix))
+                    # per-CHROMOSOME comparison bar plot (F1/Recall/Precision/GT accuracy), params-tagged
+                    outputs.extend(expand(
+                        f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/benchmarking_per_chrom/{{chromosome}}/truvari{{trf_wc}}/R_{{reference}}_T_{{truth_set_name}}{{region_suffix}}{{bed_suffix}}/bench_with_refine_results_{_pc_ext_tag}.png",
+                        sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom,
+                        reference=reference_name, trf_wc=trf_wc, truth_set_name=get_truth_set_label(variant_class="sv"),
+                        region_suffix=BENCHMARK_REGION_SUFFIX, bed_suffix=bed_suffix))
+                    # FN/FP set diffs between method pairs (def-vs-ext, ext-vs-hifiasm, def-vs-hifiasm)
+                    _pc_pairs = [("shasta2_default", _pc_ext), (_pc_ext, "hifiasm"), ("shasta2_default", "hifiasm")]
+                    for _a, _b in _pc_pairs:
+                        if _a in _pc_methods and _b in _pc_methods:
+                            outputs.extend(expand(
+                                "results_hs/hs-{k}{ds}/{sample_id}/{region_id}/benchmarking_per_chrom/{chromosome}/truvari{trf_wc}/R_{reference}_T_{truth_set_name}{region_suffix}{bed_suffix}/diffs/{pair}/diff_summary.tsv",
+                                sample_id=_sid, k=K, region_id=REGION_ID, ds=ds, chromosome=chrom, pair=f"{_a}__vs__{_b}",
+                                reference=reference_name, trf_wc=trf_wc, truth_set_name=get_truth_set_label(variant_class="sv"),
+                                region_suffix=BENCHMARK_REGION_SUFFIX, bed_suffix=bed_suffix))
+                # per-sample aggregate table across all chromosomes + methods (numbers only, no combined plot)
+                outputs.extend(expand(
+                    "results_hs/hs-{k}{ds}/{sample_id}/{region_id}/benchmarking_per_chrom/per_chrom_sv_summary.tsv",
+                    sample_id=_sid, k=K, region_id=REGION_ID, ds=ds))
+                # COMBINED-across-chromosomes result (only meaningful with >1 chromosome):
+                # sum raw TP/FP/FN per method, recompute metrics, plus the combined bar plot.
+                if len(_pc_chroms) > 1:
+                    outputs.extend(expand(
+                        "results_hs/hs-{k}{ds}/{sample_id}/{region_id}/benchmarking_per_chrom/combined_chroms/combined_sv_summary.tsv",
+                        sample_id=_sid, k=K, region_id=REGION_ID, ds=ds))
+                    outputs.extend(expand(
+                        f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/benchmarking_per_chrom/combined_chroms/bench_with_refine_results_{_pc_ext_tag}.png",
+                        sample_id=_sid, k=K, region_id=REGION_ID, ds=ds))
+
         # Stiching outputs (per-sample chunk pairs from the checkpoint)
         if config.get("STITCH_CHUNKS_PER_CHROMOSOME") and CHROMOSOMES_TO_STITCH:
           for _sid in SAMPLE_IDS:

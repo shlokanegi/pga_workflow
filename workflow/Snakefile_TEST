@@ -1,0 +1,177 @@
+## HG002 (ONT R10) pangenome-guided assembly testing workflow
+
+import configparser
+from datetime import datetime
+
+# --- CONFIGURATION SETUP ---
+SAMPLE_IDS = config['SAMPLE_IDS']
+ASM_PRESET= config['MINIMAP']['asmPreset']
+tmpdir = config['TMPDIR']
+REGION_ID = config['region_id']
+K=config['HAPLOTYPE_SAMPLING']['num_haps']
+DIPLOID_SAMPLING = config["HAPLOTYPE_SAMPLING"]["diploid_sampling"]
+ds = "ds" if DIPLOID_SAMPLING else ""
+
+GENERATE_PSEUDOHAPLOTYPES = config.get("GENERATE_PSEUDOHAPLOTYPES", False)
+RUN_HAPDIFF = config.get("RUN_HAPDIFF", False)
+RUN_DIPCALL = config.get("RUN_DIPCALL", False)
+RUN_SNIFFLES = config.get("RUN_SNIFFLES", False)
+
+# Workflow setup
+run_mode = config.get("RUN_MODE", "positive_control_only")
+read_type = config.get("READ_TYPE", "raw")
+
+wildcard_constraints:
+    region_id=REGION_ID,
+    sample_id="|".join(SAMPLE_IDS),
+    asm_preset=r"asm[0-9]+",
+    k=r"[0-9]+",
+    ds=r"(ds)?",
+    reference=r"GRCh38|CHM13|GRCh37",
+    trf_wc=r"_trf|"  # Either "_trf" or empty string ""
+
+
+## For chunking TSV
+def get_output_file_name_for_chunking_tsv():
+    """Get the output file name for the chunking TSV"""
+    chunking_params = config["CHUNK_POINT_FINDING"]["chunking_params"]
+    chunking_params_split = chunking_params.split()
+    suffix=config["CHUNK_POINT_FINDING"]["file_prefix"]
+    for i in range(0, len(chunking_params_split), 2):
+        param = chunking_params_split[i][1:]
+        value = int(chunking_params_split[i+1])
+        if param == "t" and value > 1000:
+            value = value // 1000
+            suffix+=f"_{param}{value}k"
+        elif param == "M" and value > 1000:
+            value = value // 1000
+            suffix+=f"_{param}{value}k"
+        else:
+            suffix+=f"_{param}{value}"
+    return f"results_hs/graph/{{sample_id}}/{{sample_id}}-{{k}}{{ds}}-sampled.{suffix}.tsv"
+
+
+## For reliability stats
+def get_output_file_name_for_reliability_stats():
+    """Get the output file name for the reliability stats"""
+    vg_anchors_conf_file = config["VG_ANCHORS"]["conf"]
+    with open(vg_anchors_conf_file, "r") as f:
+        for line in f:
+            if line.startswith("MIN_READS_FOR_PARTITION_COMPATIBILITY = "):
+                partition_allele_cov_threshold = line.split(" = ")[1].strip()
+            if line.startswith("ENABLE_PROBABILISTIC_RELIABILITY_CHECKING = "):
+                M1_selected = line.split(" = ")[1].strip() == "True"
+            if line.startswith("ENABLE_REFINED_PROBABILISTIC_RELIABILITY_CHECKING = "):
+                M2_selected = line.split(" = ")[1].strip() == "True"
+            if line.startswith("INVERSE_THRESHOLD = "):
+                inverse_threshold = float(line.split(" = ")[1].strip())
+            if line.startswith("ENABLE_BINOMIAL_RELIABILITY_CHECKING = "):
+                M3_selected = line.split(" = ")[1].strip() == "True"
+            if line.startswith("BINOMIAL_PVALUE_THRESHOLD = "):
+                binomial_pvalue_threshold = line.split(" = ")[1].strip()
+            if line.startswith("ALLELE_SKEW_PVALUE_THRESHOLD = "):
+                allele_skew_pvalue_threshold = line.split(" = ")[1].strip()
+
+    # Format inverse_threshold in compact scientific notation (e.g. 1e9 instead of 1000000000.0)
+    mantissa, exp = f"{inverse_threshold:.0e}".split("e")
+    it_str = f"{mantissa}e{int(exp)}"
+
+    if M1_selected:
+        suffix = f"M1_IT_{it_str}"
+    elif M2_selected:
+        suffix = f"M2_IT_{it_str}"
+    elif M3_selected:
+        suffix = f"M3_P_{binomial_pvalue_threshold}_S_{allele_skew_pvalue_threshold}"
+    else:
+        suffix = f"HEUR_cov{partition_allele_cov_threshold}"
+
+    return f"results_hs/hs-{{k}}{{ds}}/{{sample_id}}/{{region_id}}/reliable_snarl_stats/anchors_reliability_{suffix}.tsv"
+
+
+## For benchmarking analysis
+def get_reference_path():
+    """Get the path to the reference genome"""
+    reference_genome = config.get("REFERENCE")
+    return config[reference_genome]['FASTA']
+def get_reference_name():
+    """Get the name of the reference genome"""
+    reference_genome = config.get("REFERENCE")
+    return reference_genome
+def get_reference_giab_stratification_dir():
+    """Get the path to the GIAB stratification directory"""
+    reference_genome = config.get("REFERENCE")
+    return config[reference_genome]["STRATIFICATION"]
+def get_reference_trf_bed_for_hapdiff(reference):
+    """Get the path to the TRF BED file (with VNTR annotations) for hapdiff"""
+    reference_genome = config.get("REFERENCE")
+    return config.get(reference_genome, {}).get("TRF_BED", None)
+
+def _censat_flank_suffix():
+    """Return '_censatF_{flank}' when CHM13 and flank > 0, else ''."""
+    flank = int(config.get("CENSAT_FLANK", 0))
+    if config.get("REFERENCE") == "CHM13" and flank > 0:
+        return f"_censatF_{flank}"
+    return ""
+
+# Directory suffix for benchmarking outputs when censat flanks are used
+CENSAT_FLANK_DIR_SUFFIX = _censat_flank_suffix()  # e.g. "_censatF_5000" or ""
+
+# --- Per-sample chunk loading (only when RUN_PGA is enabled) ---
+# Chunk TSVs are generated per-sample by pga_chunking_TEST.smk and must exist before RUN_PGA.
+import pandas as pd
+
+CHUNK_DFS = {}           # sample_id -> DataFrame
+CHUNKS_PER_SAMPLE = {}   # sample_id -> list of chunk ID strings
+SKIP_CHROMOSOMES_PGA = []
+
+if config.get("RUN_PGA", False):
+    _chunk_tsv_pattern = get_output_file_name_for_chunking_tsv()
+    for _sid in SAMPLE_IDS:
+        _tsv_path = _chunk_tsv_pattern.format(sample_id=_sid, k=K, ds=ds)
+        CHUNK_DFS[_sid] = pd.read_csv(_tsv_path, sep='\t')
+        _chroms = CHUNK_DFS[_sid]['path_name'].str.split('#').str[2]
+        CHUNKS_PER_SAMPLE[_sid] = list(map(str, CHUNK_DFS[_sid].index[~_chroms.isin(SKIP_CHROMOSOMES_PGA)]))
+
+include: "rules_Snakefile_parallel/resources.smk"
+include: "rules_Snakefile_parallel/TEST_WORKFLOW/raw_TEST.smk"
+
+if config.get("GET_PERSONALIZED_PANGENOME_ALIGNMENTS", False):
+    include: "rules_Snakefile_parallel/TEST_WORKFLOW/pga_graph_alignments_TEST.smk"
+if config.get("GET_CHUNKING_FILES", False):
+    include: "rules_Snakefile_parallel/TEST_WORKFLOW/pga_chunking_TEST.smk"
+if config.get("RUN_PGA", False):
+    include: "rules_Snakefile_parallel/TEST_WORKFLOW/pga_TEST.smk"
+    include: "rules_Snakefile_parallel/TEST_WORKFLOW/stitching_assemblies_TEST.smk"
+    if config.get("GENERATE_PSEUDOHAPLOTYPES"):
+        include: "rules_Snakefile_parallel/TEST_WORKFLOW/qc_stats_TEST.smk"
+    if config.get("RUN_HAPDIFF") or config.get("RUN_SNIFFLES"):
+        include: "rules_Snakefile_parallel/TEST_WORKFLOW/structural_variants_TEST.smk"
+
+rule all:
+    input:
+        get_final_targets
+
+
+rule align_reads_to_linear_reference:
+        output:
+            alignment_bam = "results_hs/alignment_{reference}/{sample_id}/{sample_id}_to_{reference}_minimap.bam",
+            alignment_bam_idx = "results_hs/alignment_{reference}/{sample_id}/{sample_id}_to_{reference}_minimap.bam.bai"
+        input:
+            fastq="/private/groups/migalab/kkyriaki/experiments/data/GIAB_2025/HG002/{sample_id}/{sample_id}.fastq",
+            reference_path=get_reference_path(),
+        params:
+            reference=get_reference_name(),
+            mapMode="map-ont",
+            kmerSize=config["MINIMAP"]["kmerSize"],
+            minibatchSize=config["MINIMAP"]["minibatchSize"],
+            mdString=config["MINIMAP"]["mdString"],
+            eqxString=config["MINIMAP"]["eqxString"]
+        benchmark: "benchmarks/{sample_id}/align_reads_to_{reference}_reference.benchmark.txt"
+        log: "logs/{sample_id}/align_reads_to_{reference}_reference.log"
+        container: "docker://mkolmogo/card_minimap2:2.23"
+        threads: 64
+        shell:
+            """
+            minimap2 -ax {params.mapMode} {input.reference_path} {input.fastq} -k {params.kmerSize} -y -K {params.minibatchSize} -t {threads} {params.mdString} {params.eqxString} | samtools sort -@16 - > {output.alignment_bam}
+            samtools index -@ {threads} {output.alignment_bam}
+            """

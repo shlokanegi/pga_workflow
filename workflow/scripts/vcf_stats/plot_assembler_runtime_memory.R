@@ -78,7 +78,8 @@ LABEL_COLOR_MAP <- c(
   "Hifiasm"                          = "#D79051",
   "Hifiasm_with_error_correction"    = "#D79051",
   "Hifiasm_without_error_correction" = "#7497C3",
-  "Shasta_HapDup"                    = "#8c564b"
+  "Shasta_HapDup"                    = "#8c564b",
+  "Shasta0_HapDup"                   = "#8c564b"
 )
 FALLBACK_PALETTE <- c(
   "#1f77b4","#ff7f0e","#2ca02c","#d62728","#9467bd",

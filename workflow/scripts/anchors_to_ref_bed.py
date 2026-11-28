@@ -17,6 +17,7 @@ Outputs:
 """
 
 import argparse
+import bisect
 import csv
 import re
 import os
@@ -89,15 +90,17 @@ def parse_cigar(cigar_str):
     return [(int(x[:-1]), x[-1]) for x in re.findall(r'\d+[MIDNSHP=X]', cigar_str)]
 
 
-def build_contig_to_ref_map(cigar_ops, ref_start, strand, query_len):
+def build_contig_to_ref_map(cigar_ops, ref_start, strand, query_len, q_offset=0):
     """
     Build a mapping function: contig_position -> reference_position.
 
     Returns a list of (query_consumed, ref_consumed, query_pos, ref_pos) blocks
     that can be binary-searched.
     """
+    # q coordinates are base indices in the alignment's orientation (forward query for '+', its reverse
+    # complement for '-'); minimap2's cg:Z covers only the aligned part, so start at the aligned offset.
     blocks = []
-    q_pos = 0
+    q_pos = q_offset
     r_pos = ref_start
 
     for length, op in cigar_ops:
@@ -118,16 +121,27 @@ def build_contig_to_ref_map(cigar_ops, ref_start, strand, query_len):
     return blocks
 
 
-def project_to_ref(blocks, contig_pos, strand, query_len):
-    """Project a contig position to reference position using alignment blocks."""
-    if strand == '-':
-        contig_pos = query_len - contig_pos
-
+def project_base(blocks, contig_base, strand, query_len, qstarts=None):
+    """Reference base aligned to query BASE contig_base (0-based, forward query), or None."""
+    q = contig_base if strand == '+' else query_len - 1 - contig_base
+    if qstarts is not None:   # blocks are in increasing q order: binary search instead of a linear scan
+        i = bisect.bisect_right(qstarts, q) - 1
+        return blocks[i][2] + (q - blocks[i][0]) if i >= 0 and q < blocks[i][1] else None
     for q_start, q_end, r_start, r_end in blocks:
-        if q_start <= contig_pos < q_end:
-            offset = contig_pos - q_start
-            return r_start + offset
+        if q_start <= q < q_end:
+            return r_start + (q - q_start)
     return None
+
+
+def project_interval(blocks, contig_start, contig_end, strand, query_len, qstarts=None):
+    """Project [contig_start, contig_end) through its first and last base -> (ref_start, ref_end) or None.
+    (Projecting the exclusive end as if it were a base lost anchors on a contig's last base.)"""
+    last = contig_end - 1 if contig_end > contig_start else contig_start
+    a = project_base(blocks, contig_start, strand, query_len, qstarts)
+    b = project_base(blocks, last, strand, query_len, qstarts)
+    if a is None or b is None:
+        return None
+    return min(a, b), max(a, b) + 1
 
 
 def parse_paf(paf_path):
@@ -162,7 +176,8 @@ def parse_paf(paf_path):
                 continue
 
             cigar_ops = parse_cigar(cigar)
-            blocks = build_contig_to_ref_map(cigar_ops, ref_start, strand, query_len)
+            blocks = build_contig_to_ref_map(cigar_ops, ref_start, strand, query_len,
+                                             query_start if strand == '+' else query_len - query_end)
 
             alignments[contig].append({
                 'ref_chrom': ref_chrom,
@@ -360,15 +375,13 @@ def main():
                     if anc['contig_start'] < aln['query_start'] or anc['contig_end'] > aln['query_end']:
                         continue
 
-                    ref_pos_start = project_to_ref(
-                        aln['blocks'], anc['contig_start'], aln['strand'], aln['query_len'])
-                    ref_pos_end = project_to_ref(
-                        aln['blocks'], anc['contig_end'], aln['strand'], aln['query_len'])
+                    proj = project_interval(
+                        aln['blocks'], anc['contig_start'], anc['contig_end'], aln['strand'], aln['query_len'],
+                        aln.setdefault('qstarts', [b[0] for b in aln['blocks']]))
 
-                    if ref_pos_start is not None and ref_pos_end is not None:
+                    if proj is not None:
                         mapped = True
-                        r_start = min(ref_pos_start, ref_pos_end)
-                        r_end = max(ref_pos_start, ref_pos_end)
+                        r_start, r_end = proj
                         all_records.append({
                             **anc, 'snarl_path': snarl_path,
                             'ref_chrom': aln['ref_chrom'],

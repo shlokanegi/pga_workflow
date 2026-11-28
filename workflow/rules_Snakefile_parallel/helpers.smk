@@ -16,6 +16,22 @@ VG_BIN = config.get("VG", {}).get("bin", "vg")
 # set VG.haplotypes_bin to a graph-matched vg. Defaults to VG_BIN when unset.
 VG_HAPLOTYPES_BIN = config.get("VG", {}).get("haplotypes_bin", VG_BIN)
 
+
+def get_marker_length_from_shasta2_conf(shasta2_conf, default=1):
+    """Read the marker length (`k = N`) from a shasta2 config file.
+
+    Used as the anchor width for shasta2-DEFAULT anchors, which are marker-based (unlike the
+    external a0 anchors, which are variable-length vg paths represented as 1 bp points)."""
+    try:
+        with open(shasta2_conf) as fh:
+            for line in fh:
+                line = line.split("#", 1)[0].strip()
+                if line.replace(" ", "").startswith("k="):
+                    return int(line.split("=", 1)[1].strip())
+    except (OSError, ValueError):
+        pass
+    return default
+
 # --- Per-sample chunk metadata loaders -------------------------------------
 #
 # The chunk-point TSV is produced by the `run_chunk_point_finding` CHECKPOINT
@@ -52,7 +68,14 @@ def _load_chunk_df(sample_id, k, ds):
     _chunk_df_cache[key] = df
     chrs = df["path_name"].str.split("#").str[2]
     skip = set(config.get("SKIP_CHROMOSOMES") or [])
-    chunks = list(map(str, df.index[~chrs.isin(skip)]))
+    keep_mask = ~chrs.isin(skip)
+    # CHROMOSOME_FILTER: restrict to specific chromosomes (like CHUNKS_FILTER for chunks).
+    # Applied at the source so every per-chunk rule follows it too. Composes with
+    # SKIP_CHROMOSOMES (skip still drops) and CHUNKS_FILTER below (intersection).
+    chrom_filter = config.get("CHROMOSOME_FILTER")
+    if chrom_filter:
+        keep_mask &= chrs.isin(set(chrom_filter))
+    chunks = list(map(str, df.index[keep_mask]))
     cf = config.get("CHUNKS_FILTER")
     if cf:
         cf_set = set(map(str, cf))
@@ -85,12 +108,18 @@ def chunks_per_chromosome_for(sample_id, k, ds):
     """
     df = _load_chunk_df(sample_id, k, ds)
     skip = set(config.get("SKIP_CHROMOSOMES") or [])
+    # CHROMOSOME_FILTER: keep only these chromosomes (None -> all). Composes with
+    # SKIP_CHROMOSOMES (skip wins) and CHUNKS_FILTER (intersection).
+    chrom_filter = config.get("CHROMOSOME_FILTER")
+    chrom_keep = set(chrom_filter) if chrom_filter else None
     cf = config.get("CHUNKS_FILTER")
     cf_set = set(map(int, cf)) if cf else None
     out = {}
     for cid, row in df.iterrows():
         chrom = row["path_name"].split("#")[2]
         if chrom in skip:
+            continue
+        if chrom_keep is not None and chrom not in chrom_keep:
             continue
         if cf_set is not None and cid not in cf_set:
             continue
@@ -111,7 +140,16 @@ def chunk_pairs_per_chromosome_for(sample_id, k, ds):
 
 
 def get_ont_r10_fastq(wildcards):
-    """Return the ONT R10 FASTQ path for wildcards.sample_id from config.
+    """Return the long-read source path for wildcards.sample_id from config.
+
+    Which config section is read is selected by READ_TYPE_TECH (sequencing technology; this is
+    SEPARATE from READ_TYPE, which stays raw-vs-error-corrected):
+        READ_TYPE_TECH == "HIFI_READS" -> config["HIFI_READS"]    (PacBio HiFi; may be .bam/.cram)
+        anything else / unset          -> config["ONT_R10_READS"] (ONT R10 FASTQ)
+
+    The returned path is the RAW source, which for HiFi is typically an unaligned BAM.
+    convert_fq_to_fasta handles both (samtools fasta for BAM/CRAM, awk for FASTQ). Tools that
+    need FASTQ/FASTA specifically (e.g. vg giraffe) should use get_giraffe_reads() instead.
 
     Used by:
         - Snakefile
@@ -123,13 +161,72 @@ def get_ont_r10_fastq(wildcards):
         - hifiasm.smk
         - hifiasm_without_ec.smk
     """
-    reads = config["ONT_R10_READS"]
+    if is_hifi_read_type():
+        section_name, reads = "HIFI_READS", config.get("HIFI_READS", {}) or {}
+    else:
+        section_name, reads = "ONT_R10_READS", config.get("ONT_R10_READS", {}) or {}
     sample_id = wildcards.sample_id
     if sample_id not in reads:
         raise KeyError(
-            f"No ONT R10 read path configured for sample '{sample_id}' in ONT_R10_READS"
+            f"No read path configured for sample '{sample_id}' in {section_name}"
         )
     return reads[sample_id]
+
+
+def is_hifi_read_type():
+    """True when the config selects PacBio HiFi reads (READ_TYPE_TECH: 'HIFI_READS').
+
+    READ_TYPE_TECH is the sequencing technology; READ_TYPE remains raw-vs-error-corrected.
+    """
+    return config.get("READ_TYPE_TECH") == "HIFI_READS"
+
+
+def get_giraffe_preset():
+    """`vg giraffe --parameter-preset` matching the configured read type.
+
+    vg offers: chaining-sr / default / fast / hifi / r10 / srold.
+    """
+    return "hifi" if is_hifi_read_type() else "r10"
+
+
+def get_minimap2_read_preset():
+    """minimap2 `-ax` preset for aligning READS to a linear reference.
+
+    map-hifi for PacBio HiFi, map-ont otherwise. This is only for READ alignment -- assembly-to-
+    reference alignments use config MINIMAP.asmPreset (asm10) and are unaffected.
+    """
+    return "map-hifi" if is_hifi_read_type() else "map-ont"
+
+
+def get_reads_fastq(wildcards):
+    """Reads as FASTQ for aligners (vg giraffe, minimap2).
+
+    No aligner here reads a BAM directly, and the HiFi source IS an unaligned BAM, so return the
+    converted results/reads/{sample}.fastq (rule convert_reads_to_fastq). FASTQ rather than FASTA
+    so base qualities survive -- see get_giraffe_reads for why that matters to the GAF layout.
+    ONT R10 is already FASTQ and is used directly, so that path is unchanged.
+    """
+    if is_hifi_read_type():
+        return f"results/reads/{wildcards.sample_id}.fastq"
+    return get_ont_r10_fastq(wildcards)
+
+
+def get_giraffe_reads(wildcards):
+    """Reads file handed to `vg giraffe -f`.
+
+    giraffe's -f takes FASTQ/FASTA only -- it cannot read a BAM. The HiFi source is an unaligned
+    BAM, so point giraffe at the converted results/reads/{sample}.FASTQ (convert_reads_to_fastq,
+    via `samtools fastq`).
+
+    It must be FASTQ, not FASTA: with no base qualities giraffe omits the bq:Z: GAF tag, the tag
+    columns shift 16 -> 15, and vg_anchors' fixed CS_TAG_ID then reads the wrong column and fails
+    every record with "ERROR IN CS LINE" (0 reads -> 0 snarls -> no anchors).
+
+    ONT R10 is already FASTQ, so it is used directly and that path is unchanged.
+    """
+    if is_hifi_read_type():
+        return f"results/reads/{wildcards.sample_id}.fastq"
+    return get_ont_r10_fastq(wildcards)
 
 
 def get_ont_r10_fai(wildcards):
@@ -205,6 +302,60 @@ def get_anchor_length_from_vg_anchors_conf(anchors_conf):
                 return int(line.split(" = ")[1].strip())
 
 
+def shasta2_external_conf(config):
+    """The shasta2 conf for assemblies from external (vg-anchors / pangenome) anchors: SHASTA2.external_conf,
+    or SHASTA2.conf where a config gives only one, as every config before 2026-10-19 did. SHASTA2.conf is the
+    conf for shasta2's own (default) anchors, and the one their marker length is read from.
+
+    Used by:
+        - pga.smk
+        - pga_combine_per_chrom.smk
+    """
+    shasta2 = config["SHASTA2"]
+    return shasta2.get("external_conf") or shasta2["conf"]
+
+
+def hg002_aligned_reads_fastq(wildcards):
+    """The FASTQ of one chromosome's HG002-aligned reads: HG002_ALIGNED_READS.<sample_id>.fastq_glob in its
+    fastq_dir, with {chromosome} filled in. For E821 these are Konstantinos's files, the reads whose PRIMARY
+    alignment is on that chromosome (maternal or paternal) when all reads are aligned to HG002 v1.1 with
+    `minimap2 -ax lr:hqae --secondary=no`, any MAPQ (E821_StdMix_<chr>:0-<Mb>.fastq). Exactly one file must match.
+
+    Used by:
+        - pga_combine_per_chrom.smk (rule hg002_aligned_reads_per_chromosome)
+    """
+    import glob
+    from snakemake.exceptions import WorkflowError
+    s = config["HG002_ALIGNED_READS"][wildcards.sample_id]
+    pattern = f"{s['fastq_dir']}/{s['fastq_glob'].replace('{chromosome}', wildcards.chromosome)}"
+    hits = glob.glob(pattern)
+    if len(hits) == 1:
+        return hits[0]
+    # 2026-11-21: Konstantinos's per-chromosome FASTQs were deleted (by 2026-11-14; only the BAM is left). A read set
+    # already made from one (results/reads/<sample>/hg002_aligned/<chr>.fasta + .fai + .source.txt, which records
+    # the FASTQ) is kept as it is: no input, so the rule is not rerun.
+    import os
+    made = f"results/reads/{wildcards.sample_id}/hg002_aligned/{wildcards.chromosome}"
+    if not hits and all(os.path.exists(made + x) for x in (".fasta", ".fasta.fai", ".source.txt")):
+        return []
+    raise WorkflowError(f"HG002-aligned reads for {wildcards.sample_id} {wildcards.chromosome}: {len(hits)} files match {pattern}")
+
+
+def shasta2_default_reads(wildcards):
+    """The reads the shasta2-DEFAULT per-chromosome assembly gets. SHASTA2.default_reads "hg002_aligned" (since
+    2026-10-20, the user's rule): the chromosome's HG002-aligned reads, made once into results/reads/<sample>/
+    hg002_aligned/<chr>.fasta and shared by every region and shasta2 build. "graph" (the default, and every
+    config before): the region's reads from the graph, as the vg-anchors assemblies use.
+
+    Used by:
+        - pga_combine_per_chrom.smk (rule run_shasta2_assembly_default_per_chromosome)
+    """
+    if str(config["SHASTA2"].get("default_reads", "graph")) == "hg002_aligned":
+        return f"results/reads/{wildcards.sample_id}/hg002_aligned/{wildcards.chromosome}.fasta"
+    return (f"results_hs/hs-{wildcards.k}{wildcards.ds}/{wildcards.sample_id}/{wildcards.region_id}/combined/"
+            f"{wildcards.chromosome}/shasta/{wildcards.sample_id}.subregion.fasta")
+
+
 def shasta2_external_suffix(config):
     """Path-safe suffix for the shasta2-external output dir, derived from
     RUN_SHASTA2_PER_CHUNK.extra_args. Returns "" for empty args (unsuffixed,
@@ -224,6 +375,68 @@ def shasta2_external_suffix(config):
     if len(tok) > 80:                                    # stay well under the 255-char fs limit
         tok = tok[:60] + "-" + hashlib.md5(s.encode()).hexdigest()[:8]
     return "_" + tok
+
+
+def shasta2_default_min_read_length_arg(config):
+    """The --min-read-length the shasta2-DEFAULT assembly is given. RUN_SHASTA2_PER_CHUNK.default_min_read_length:
+    "conf" gives none, so the shasta2 conf's own min-read-length applies; a number gives that; unset gives
+    RUN_SHASTA2_PER_CHUNK.min_read_length, as every config before 2026-10-19 did. None either where
+    default_extra_args has its own, since shasta2 takes an option once.
+
+    Used by:
+        - pga_combine_per_chrom.smk
+    """
+    run = config.get("RUN_SHASTA2_PER_CHUNK", {}) or {}
+    if "--min-read-length" in str(run.get("default_extra_args", "") or "").split():
+        return ""
+    value = run.get("default_min_read_length", run.get("min_read_length"))
+    if value is None or str(value).strip().lower() == "conf":
+        return ""
+    return f"--min-read-length {int(value)}"
+
+
+def shasta2_default_suffix(config):
+    """Path-safe suffix for the shasta2-DEFAULT output dir, from RUN_SHASTA2_PER_CHUNK.default_extra_args
+    (same token rules as shasta2_external_suffix). "" when unset, so the dir stays `shasta2_default`
+    and existing default assemblies are reused. A numeric default_min_read_length adds its own token, so
+    a cutoff given that way names the dir as one given in default_extra_args would."""
+    import re, hashlib
+    run = config.get("RUN_SHASTA2_PER_CHUNK", {}) or {}
+    s = str(run.get("default_extra_args", "") or "").strip()
+    mrl = run.get("default_min_read_length")
+    if mrl is not None and str(mrl).strip().lower() != "conf":
+        s = f"--min-read-length {int(mrl)} {s}".strip()
+    if not s:
+        return ""
+    tok = "_".join(t.lstrip("-") for t in s.split())
+    tok = re.sub(r"[^A-Za-z0-9._-]", "-", tok)
+    if len(tok) > 80:
+        tok = tok[:60] + "-" + hashlib.md5(s.encode()).hexdigest()[:8]
+    return "_" + tok
+
+
+def shasta2_default_dir(config):
+    """combined/{chromosome}/<this>/ for the shasta2-default assembly. Used by pga_combine_per_chrom.smk,
+    pga_sv_benchmark_per_chrom.smk and final_targets/raw.smk so their paths always agree. The profile
+    reruns on mtime only, so new default_extra_args must change the dir to get a new assembly."""
+    return "shasta2_default" + shasta2_default_suffix(config)
+
+
+def get_shasta2_anchor_types():
+    """Normalize RUN_SHASTA2_PER_CHUNK.anchor_type into a SET of {"external", "default"}.
+
+    Accepts a single string ("external" / "default"), the string "both", or a list
+    (e.g. ["external", "default"]) -- so a single run can build BOTH shasta2 flavors.
+
+    Used by:
+        - final_targets/raw.smk (per-chromosome combined assembly target gating)
+    """
+    at = (config.get("RUN_SHASTA2_PER_CHUNK", {}) or {}).get("anchor_type", "external")
+    if isinstance(at, (list, tuple, set)):
+        return {str(x).strip() for x in at if str(x).strip()}
+    if str(at).strip().lower() == "both":
+        return {"external", "default"}
+    return {str(at).strip()}
 
 
 def filter_anchors_by_coverage(in_jsonl, out_jsonl, min_coverage):

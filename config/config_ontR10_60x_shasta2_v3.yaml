@@ -1,0 +1,404 @@
+# URLS TO DATA
+
+SAMPLE_IDS:
+  # - PAW70337
+  # - PAW71238
+  - E821
+  # - E821_ec
+
+# CHUNKS_FILTER: ["2", "4", "5", "8", "11", "12", "13", "16", "17", "18", "19"]
+# CHUNKS_FILTER: ["3", "4", "8", "11", "", "13"]
+# CHUNKS_FILTER: ["85", "86", "66", "67", "68", "69"]
+# CHUNKS_FILTER: ["0", "1", "5", "6", "7", "8", "10", "12", "14", "15", "22", "45", "62", "63", "64", "65", "84"]
+# SKIP_CHROMOSOMES: ["chrM"]
+# SKIP_CHROMOSOMES: ["chrX", "chrY", "chrM"]
+# CHROMOSOME_FILTER: ["chr1", "chr6", "chr12", "chr20"]
+# 2026-10-08: every autosome, for the shasta2_default (+ pseudo) baseline of the whole-genome vg-call run
+# (vg-call-testing-wf run07) and GQC. chrX/chrY left out: GQC and paf_metrics need both haplotypes.
+CHROMOSOME_FILTER: ["chr1", "chr2", "chr3", "chr4", "chr5", "chr6", "chr7", "chr8", "chr9", "chr10", "chr11",
+                    "chr12", "chr13", "chr14", "chr15", "chr16", "chr17", "chr18", "chr19", "chr20", "chr21", "chr22"]
+
+# ONT R10 long reads per sample (used by align_reads_with_vg_giraffe and others)
+ONT_R10_READS:
+  # PAW70337: "/private/groups/migalab/kkyriaki/experiments/data/GIAB_2025/HG002/PAW70337/PAW70337.fastq"
+  # PAW71238: "/private/groups/migalab/kkyriaki/experiments/data/GIAB_2025/HG002/PAW71238/PAW71238.fastq"
+  E821: "/private/groups/migalab/kkyriaki/experiments/data/E821_StdMix/06_11_24_R1041_UL_HG002_E821-StdMix_1_dorado0.7.1_sup5.0.0.fastq"
+  # E821_ec: "/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/results_hs/hs-16/E821/hifiasm/E821.ec.fq"
+
+RUN_DOWNSAMPLE_READS: False
+GENOME_SIZE_BP: 6200000000   # diploid human, ~6.2Gb
+
+# graph_base: "/private/groups/patenlab/anovak/projects/hprc/lr-giraffe/graphs/hprc-v1.1-mc-chm13.d9"
+# graph_snarl: "/private/groups/migalab/shnegi/vg_anchors_project/graphs/hprc-v1.1-mc-chm13.d9.snarls"
+
+# ############# V2 frequency filtered graphs ################
+# graph_base: "/private/home/ghickey/dev/work/hprc-v2.0-feb28/hprc-v2.0-mc-chm13-eval/hprc-v2.0-mc-chm13-eval.d46"
+# graph_snarl: "/private/groups/migalab/shnegi/vg_anchors_project/graphs/hprc-v2.0-mc-chm13-eval.d46.snarls"
+
+############ V2 normal graph for haplotype-sampling ################
+graph_base: "/private/groups/cgl/hprc-graphs/hprc-v2.0-feb28/hprc-v2.0-mc-chm13-eval/hprc-v2.0-mc-chm13-eval"
+
+############ V2 normal graph with HG002 assembly included, to be used as a positive control ################
+graph_base_hg2: "/private/groups/cgl/hprc-graphs/hprc-v2.0-feb28/hprc-v2.0-mc-chm13/hprc-v2.0-mc-chm13"
+# graph_snarl: "/private/groups/cgl/hprc-graphs/hprc-v2.0-feb28/hprc-v2.0-mc-chm13-eval/hprc-v2.0-mc-chm13-eval.snarls" # use only when doing full v2 graph mapping
+
+minparams: "k31.w50.W"
+chm13_ref: "/private/groups/migalab/references/CHM13/chm13v2.0.fa"
+chm13_noY_ref: "/private/groups/migalab/references/CHM13/chm13v2.0_noY.fa.gz"
+chm13_censat_bed: "/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/snarl_tree_builder_cpp/chm13v2.0.cenSat.v2.0.bed"
+
+HG002v101_ref: "/private/groups/migalab/kkyriaki/references/unziped/hg002v1.0.1.fasta"
+HG002v101_ref_index: "/private/groups/migalab/kkyriaki/references/unziped/hg002v1.0.1.fasta.fai"
+HG002v101_censat_bed: "/private/groups/migalab/shnegi/vg_anchors_project/references/hg002v1.0.1.cenSatv2.0.bed"
+
+HG002v1_1_ref: "/private/groups/migalab/kkyriaki/references/unziped/hg002v1.1.fasta"
+HG002v1_1_ref_index: "/private/groups/migalab/kkyriaki/references/unziped/hg002v1.1.fasta.fai"
+HG002v1_1_censat_bed: "/private/groups/migalab/shnegi/vg_anchors_project/references/hg002v1.1.cenSatv2.0.bed"
+
+MINIMAP:
+  bin: "/private/home/shnegi/local/bin/minimap2"   # minimap2 v2.31-r1302
+  kmerSize: 17
+  minibatchSize: "5G"
+  mdString: ""  # other option "--MD"
+  eqxString: "--eqx"  # if not, then ""
+  asmPreset: "asm10"
+
+HAPLOTYPE_SAMPLING:
+  k: 29
+  m: 128
+  v: 2
+  num_haps: 16
+  diploid_sampling: False
+
+ANALYSEPAF:
+  bin: "/private/groups/migalab/shnegi/vg_anchors_project/analyzePaf_paolo"
+
+DISPLAYPAF:
+  bin: "/private/groups/migalab/shnegi/vg_anchors_project/DisplayPafAlignments"
+
+SHASTA:
+  bin: "/private/groups/migalab/shnegi/vg_anchors_project/shasta_dev/shasta-debugging-diploid-injection"
+  # bin: "/private/groups/migalab/shnegi/vg_anchors_project/shasta_dev/shasta-debugging-poa-anchor-pruning-repeatanchors-outliers-shim-testing-2"
+  conf: "/private/groups/migalab/shnegi/vg_anchors_project/anchors_TEST_s3.conf"
+  # conf: "/private/groups/migalab/shnegi/vg_anchors_project/anchors.conf"
+
+SHASTA2:
+  # 2026-10-20: shasta2 c85a09d (Paolo's fix of the 970dcea createReverseComplementEdge assertion: read following skips
+  # updates that would not simplify the graph; strand separation also removes zero-length segments). Same confs.
+  # 2026-10-19: shasta2 970dcea (2026-10-18), with Paolo's two confs: `conf` for shasta2's own (default)
+  # anchors, `external_conf` for external (vg-anchors / pangenome) anchors. A config without
+  # external_conf uses `conf` for both, as before. The container's shasta2.so matches the binary.
+  bin: "/private/home/shnegi/shasta2-build/shasta2-install/bin/shasta2_c85a09d"
+  # bin: "/private/home/shnegi/shasta2-build/shasta2-install/bin/shasta2_c109c2d"
+  # bin: "/private/home/shnegi/shasta2-build/shasta2-install/bin/shasta2_a8bb0c9"
+  # bin: "/private/home/shnegi/shasta2-build-prev/shasta2-install/bin/shasta2_fe6cba1"
+  # bin: "/private/home/shnegi/shasta2-build/shasta2-install/bin/shasta2_c0421bd_stageD"
+  # bin: "/private/home/shnegi/shasta2-build/shasta2-install/bin/shasta2"
+  # bin: "/private/home/shnegi/shasta2-build/shasta2-install/bin/shasta2_test"
+  
+  # conf: "/private/home/shnegi/shasta2-build-prev/shasta2-install/conf/ONT-diploid-40x-60kb-Q25-2026.08.03.conf"
+  # conf: "/private/home/shnegi/shasta2/conf/ONT-diploid-40x-60kb-Q25-2026.09.22.conf"    # for shasta2_default
+  # conf: "/private/home/shnegi/shasta2/conf/ONT-diploid-40x-60kb-Q25-2026.10.01.conf"    # for shasta2_default (c109c2d)
+  # conf: "/private/home/shnegi/shasta2/conf/ONT-diploid-40x-60kb-Q25-2026.08.14.conf"  # for vg-anchors+shasta2
+  conf: "/private/home/shnegi/shasta2/conf/ONT-diploid-40x-60kb-Q25-2026.10.13.conf"    # for shasta2_default
+  external_conf: "/private/home/shnegi/shasta2/conf/ONT-diploid-40x-60kb-Q25-pangenome-2026.10.08.conf"   # for vg-anchors+shasta2
+  container: "docker://quay.io/shnegi/test-shasta2:c85a09d"
+  # 2026-10-20 (user): shasta2-default assembles the HG002-aligned reads (HG002_ALIGNED_READS below), made once into
+  # results/reads/<sample>/hg002_aligned/<chr>.fasta by rule hg002_aligned_reads_per_chromosome; the vg-anchors
+  # (PGA) assemblies keep the graph reads. "graph" restores the graph reads for shasta2-default too.
+  default_reads: hg002_aligned
+  # container: "docker://quay.io/shnegi/test-shasta2:c109c2d"
+# Shasta2
+RUN_SHASTA2_PER_CHUNK:
+  turn_on: True
+  anchor_type: "default" # "external, default, both   (was "default"; both = vg-anchors + shasta2_default)
+  intermediate_assembly_stage: ""
+  min_read_length: 0
+  min_anchor_coverage: 10
+  # Post-assembly homopolymer polishing against the pangenome haplotypes. Requires
+  # anchor_type == "external": it needs the anchor<->graph correspondence that external anchors
+  # provide. When True the final FASTA is polished and the polished copy is put through the SAME
+  # HG002 evaluation chain as the unpolished one (minimap2 -> analysePaf -> lassen -> censat clip
+  # -> analysePaf), so the two are directly comparable. Unpolished outputs are untouched.
+  assembly_polishing: True
+  # Only rewrite homopolymer runs at least this long (where ONT error concentrates).
+  polish_min_hp_run: 6
+  # Minimum haplotypes that must agree before a run is rewritten.
+  polish_min_haps: 3
+  # The modal panel length must hold at least this fraction, else the run is reported as
+  # polymorphic (possibly a real heterozygous homopolymer) and left alone.
+  polish_agree_frac: 0.8
+  # Never change a run by more than this many bases; a bigger jump is more likely a real indel.
+  polish_max_delta: 5
+  # window (default): each long homopolymer is grouped with the nearest anchors STRICTLY outside
+  #   it, so a run that an anchor happens to split is still correctable (on chunk 1 this removed
+  #   all 7,056 boundary refusals and cut ambiguous placements 4.5x).
+  # interval: the original one-job-per-anchor-step behaviour, kept for A/B comparison.
+  polish_mode: "window"
+  # Which edit classes to apply, IN ORDER. "hp" = homopolymer run lengths (validated).
+  # "str" = short tandem repeat copy counts, OFF by default: it uses the same panel-as-truth rule
+  #   with stricter thresholds, but that rule is a WEAKER assumption for STRs (copy number mutates
+  #   fast, so a real sample allele can be absent from a thin local panel). "none" disables editing.
+  # ORDER MATTERS -- use "str,hp", never "hp,str": the hp pass places a window by matching the
+  #   WHOLE window's homopolymer-compressed key, and an uncorrected STR copy-count difference
+  #   anywhere in that window changes the key, so hp silently corrects nothing there.
+  polish_edits: "hp"
+  # STR tuning (only used when polish_edits includes "str").
+  polish_str_min_period: 2      # period 1 is a homopolymer -- that is the hp pass
+  polish_str_max_period: 6
+  polish_str_min_units: 3       # minimum motif copies to count as an STR
+  polish_str_min_haps: 5        # stricter than polish_min_haps, on purpose
+  polish_str_agree_frac: 0.9    # stricter than polish_agree_frac, on purpose
+  polish_str_max_delta_units: 1 # a one-unit slip is classic stutter; more is likely a real allele
+  polish_str_flank_bp: 12       # exact, unique flank required each side before comparing
+  # The full exact args are also written to params.txt inside each output dir.
+  # extra_args: "--prune-before-phasing --find-superbubbles-max-distance 100 --prune-length 1000 --min-anchor-graph-edge-coverage 6"
+  # extra_args: "--find-superbubbles-max-distance 100 --min-anchor-graph-edge-coverage 0 --read-following-segment-length-threshold 100"
+  # extra_args: "--find-superbubbles-max-distance 100 --min-anchor-graph-edge-coverage 6 --detangle-epsilon 0.1"
+  # extra_args: "--find-superbubbles-max-distance 100 --min-anchor-graph-edge-coverage 6 --min-anchor-graph-edge-coverage-fraction 0 --use-msa1"
+  # extra_args: "--find-superbubbles-max-distance 100 --min-anchor-graph-edge-coverage 6 --use-msa1"
+  # extra_args: "--find-superbubbles-max-distance 100 --min-anchor-graph-edge-coverage 6 --use-msa1 --homopolymer-model /private/groups/migalab/shnegi/vg_anchors_project/test_shasta2/HomopolymerModel-ONT-R10.4.1-sup5.0.0-2026-09-25.csv"
+  # extra_args: "--find-superbubbles-max-distance 100 --min-anchor-graph-edge-coverage 6 --use-msa1 --homopolymer-model ONT-R10.4.1-sup5.0.0-2026-09-28"
+  # extra_args: "--find-superbubbles-max-distance 100 --min-anchor-graph-edge-coverage 6 --use-msa1 --homopolymer-model ONT-R10.4.1-sup5.0.0-2026-09-28 --create-pseudo-assembly"   # c109c2d
+  # 970dcea: the pangenome conf (external_conf) sets everything in the line above (edge coverage 6 / 0.25
+  # under the new OR rule, superbubble distance 100, msa1, the homopolymer model, the pseudo-assembly).
+  extra_args: ""
+  # Extra shasta2 args for the DEFAULT (shasta2 marker-anchor) assembly only. Non-empty args are added
+  # to its dir name (combined/<chr>/shasta2_default_<args>/), so a new setting builds a new assembly
+  # instead of overwriting shasta2_default/. Leave "" to keep using the existing shasta2_default/.
+  # default_extra_args: ""
+  # default_extra_args: "--homopolymer-model /private/groups/migalab/shnegi/vg_anchors_project/test_shasta2/HomopolymerModel-ONT-R10.4.1-sup5.0.0-2026-09-25.csv"
+  # default_extra_args: "--homopolymer-model ONT-R10.4.1-sup5.0.0-2026-09-28"
+  # 970dcea (2026-10-19): the default assembly runs on the 10.13 default conf as written (the user's choice).
+  # default_min_read_length "conf" passes no --min-read-length, so the conf's 10 kb cutoff applies rather than
+  # RUN_SHASTA2_PER_CHUNK.min_read_length (0, which the c109c2d default runs used); the conf also sets msa1
+  # and the 2026-09-28 homopolymer model. It does not create the pseudo-assembly, so that flag is passed.
+  # c109c2d: default_extra_args: "--homopolymer-model ONT-R10.4.1-sup5.0.0-2026-09-28 --create-pseudo-assembly"
+  default_min_read_length: conf
+  default_extra_args: "--create-pseudo-assembly"
+
+LASSEN:
+  bin: "/private/groups/migalab/shnegi/apps/lassenBuild/lassen"
+
+# vg binary used by ALL `vg ...` commands across the workflow (referenced as {VG_BIN}).
+# Unset -> falls back to `vg` on PATH (/private/groups/migalab/shnegi/apps/vg/bin/vg).
+VG:
+  bin: "/private/groups/migalab/shnegi/vg_anchors_project/vg_recomb"
+  # vg used ONLY for haplotype_sample_graph (reads the reference graph's .hapl). The shared
+  # HPRC-v2 .hapl is format v4, which vg_recomb (1.74) can't load (needs v5-6), so this step
+  # uses the graph-matched older vg. The sampled .gbz it produces is compatible with vg_recomb
+  # downstream. Remove this once a v5-6 .hapl is available (then it defaults to `bin`).
+  haplotypes_bin: "/private/groups/migalab/shnegi/apps/vg/bin/vg"
+
+VG_ANCHORS:
+  conf: "/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/vg_anchors_config_shasta2_TESTING.ini"
+
+
+CHUNK_POINT_FINDING:
+  construct_snarl_tree_map_bin: "/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/snarl_tree_builder_cpp/construct_snarl_tree_map"
+  chunk_point_finding_bin: "/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/snarl_tree_builder_cpp/chunk_point_finding"
+  blacklist_bin: "/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/snarl_tree_builder_cpp/blacklist_nodes_5000kb_threshold/all_blacklist_nodes.bin"
+  whitelist_bin: "/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/snarl_tree_builder_cpp/whitelist.bin"
+  whitelist_chr: "chrY"
+  file_prefix: "chunk_points_noCENT5000kb"
+  chunking_params: "-w 1000 -s 500 -m 5 -d 50 -D 75 -t 80000 -M 35000 -v 1000 -S 10"
+
+
+HIC_DATA:
+  R1: "/private/groups/migalab/shnegi/vg_anchors_project/HIC_HG002/HG002.HiC_2_NovaSeq_rep1_run2_S1_L001_R1_001.fastq.gz"
+  R2: "/private/groups/migalab/shnegi/vg_anchors_project/HIC_HG002/HG002.HiC_2_NovaSeq_rep1_run2_S1_L001_R2_001.fastq.gz"
+
+TMPDIR: "/data/tmp"
+
+# Control which part of the workflow to run.
+RUN_MODE: "no_positive_control"       # "no_positive_control" | "positive_control_only"
+READ_TYPE: "raw"                       # Controls whether to use error corrected reads or raw reads
+
+RUN_GBZ_QUERY: True               # If True, run gbz query for subgraph extraction (pg.vg, dist, gaf)
+USE_FULL_GRAPH: False             # If True, use full graph for anchor generation and gbz queried reads and index. NOTE: This will overwrite the anchors/ directory.
+RUN_DEBUGGING: True              # If True, generate all debugging output files (reliable snarls files, bandage debugging files, etc.)
+
+# Low-complexity anchor pruning: after the point-transform (make_anchors_non_overlapping.py),
+# drop point anchors whose read windows sit inside a homopolymer / short-tandem-repeat run
+# (ambiguous placement under read stutter). The point-transformed anchors are saved as
+# subgraph.anchors.json.extended.point-transformed.json; the pruned set becomes the downstream
+# subgraph.anchors.json.extended.jsonl. When enabled=False, no anchors are dropped and
+# extended.jsonl is just a copy of the point-transformed file.
+ANCHOR_PRUNING:                    # shasta2-based low-complexity pruning (prune_anchors_low_complexity)
+  enabled: False                   # master switch for the pruning step
+  k: 35                            # expand k bp each side of the anchor point -> 2k window (needs 2k<=128)
+  repeat_thresholds: "8,3,3,3,3,3" # max exact-repeat copies per period 1..6 (period-1 = homopolymer); flag if count > threshold
+  distinct_thresholds: "4,12,24"   # min distinct sub-k-mers per length 1,2,3; flag if count < threshold
+  flag_frac: 0.5                   # prune if > this fraction of full-window reads are low-complexity
+  min_reads: 2                     # min reads with a full window needed to make a call (else keep the anchor)
+  keep_reliable: False             # True = do not prune a low-complexity anchor whose snarl is reliably phased
+
+USE_SHASTA2: False
+RUN_REGIONAL_MODE: False
+RUN_SHASTA2: False
+RUN_SHASTA0: True
+RUN_HIFIASM: True
+RUN_HIFIASM_WITHOUT_EC: False
+RUN_HIFIASM_WITH_HIC_READS: False
+
+## Workflow control flags
+ASSEMBLE_CHUNKS: True
+ASSEMBLE_ENTIRE_CHROMOSOME: False
+STITCH_CHUNKS_PER_CHROMOSOME: False
+# Combine all chunks of a chromosome into ONE shasta2-external assembly (dedup overlapping
+# anchors, keep higher-coverage). Requires RUN_SHASTA2_PER_CHUNK anchor_type == "external".
+COMBINE_ANCHORS_PER_CHROMOSOME: True
+REMOVE_CENSAT_ALIGNED_CONTIGS: False
+GENERATE_PSEUDOHAPLOTYPES: False
+RUN_GFASE: False
+
+## For debugging
+RUN_SV_DEBUGGING: True
+
+## Workflow evaluation
+PERFORMANCE_EVALUATION: False
+
+## QC workflow
+RUN_QC_WF: False
+
+## Structural variants workflow
+RUN_HAPDIFF: True
+RUN_SNIFFLES: True
+RUN_CUTESV: False
+## Small variants workflow
+RUN_DIPCALL: False
+
+## Benchmarking
+RUN_BENCHMARKING: False
+# Per-chromosome SV benchmarking of the combine-per-chromosome shasta2 assemblies
+# (shasta2_external + shasta2_default) vs hifiasm + sniffles, restricted per chromosome.
+# Requires COMBINE_ANCHORS_PER_CHROMOSOME + RUN_HAPDIFF (hapdiff + truth infra); the sniffles
+# baseline additionally needs RUN_SNIFFLES.
+#
+# Splitting the mixed per-chrom assembly into hap1/hap2:
+#  * EXTERNAL (PGA) -- reference-free, by the graph, then a PAF secondary check. Contigs that
+#    assemble the two alleles of the same HET snarls (different anchors at a snarl present in exactly
+#    two contigs) are 2-coloured into opposite haps; HOMOZYGOUS snarls (both contigs carry the SAME
+#    anchor) are ignored. Contigs the snarl method cannot pair are then run through the same PAF
+#    COVERAGE COMPETITION as the default (below), so a missed diploid pair is split and a contig that
+#    maps confidently to one parent is moved there; the rest stay homozygous (both haps). Snarl tunables:
+#      PERCHROM_HAP_MIN_SHARED_SNARLS         min shared het snarls to pair two contigs (default 3)
+#      PERCHROM_HAP_MUTUAL_BEST_MIN_SHARED    rescue near-homozygous pairs that are each other's
+#                                             best partner and share >= this many het snarls (1; 0=off)
+#  * DEFAULT -- no anchor->snarl mapping, so it uses the reference PAF by COVERAGE COMPETITION
+#    (not per-contig mapq): contigs whose best alignment intervals overlap on the same parent are
+#    clustered into loci and 2-coloured, so two contigs at one locus go to opposite haps. A lone
+#    contig aligning to both parents is homozygous (BOTH haps) unless it maps confidently to one
+#    (|mapq gap| >= PERCHROM_PAF_MAPQ_DIFF); aligning to only one parent -> that hap.
+#  Shared PAF-competition tunables (external secondary check + default):
+#      PERCHROM_PAF_MIN_MATCHES        ignore alignments with fewer matched bases (default 1000)
+#      PERCHROM_PAF_MIN_OVERLAP_FRAC   overlap (of shorter interval) to call two contigs a locus (0.5)
+#      PERCHROM_PAF_SECONDARY_MIN_FRAC a hap counts for a contig only if its best alignment is
+#                                      >= this fraction of the contig's overall best (default 0.5)
+#      PERCHROM_PAF_MAPQ_DIFF          mapq gap to call a lone both-aligning contig hap-specific (10)
+RUN_PERCHROM_SV_BENCHMARKING: False
+PERCHROM_HAP_MIN_SHARED_SNARLS: 3
+PERCHROM_HAP_MUTUAL_BEST_MIN_SHARED: 1
+PERCHROM_PAF_MIN_MATCHES: 1000
+PERCHROM_PAF_MIN_OVERLAP_FRAC: 0.5
+PERCHROM_PAF_SECONDARY_MIN_FRAC: 0.5
+PERCHROM_PAF_MAPQ_DIFF: 10
+# BENCHMARK_REGION_NAME: "notinalldifficultregions"
+# BENCHMARK_REGION_BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/genome-stratifications/v3.6/CHM13@all/Union/CHM13_notinalldifficultregions.bed.gz"
+# BENCHMARK_REGION_NAME: "segdups"
+# BENCHMARK_REGION_BED: ["/private/groups/migalab/shnegi/vg_anchors_project/references/genome-stratifications/v3.6/CHM13@all/SegmentalDuplications/CHM13_segdups.bed.gz", "/private/groups/migalab/shnegi/vg_anchors_project/references/genome-stratifications/v3.6/CHM13@all/SegmentalDuplications/CHM13_segdups_gt10kb.bed.gz"]
+# BENCHMARK_REGION_NAME: "alllowmapandsegdupregions"
+# BENCHMARK_REGION_BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/genome-stratifications/v3.6/CHM13@all/Union/CHM13_alllowmapandsegdupregions.bed.gz"
+# BENCHMARK_REGION_NAME: "alldifficultregions"
+# BENCHMARK_REGION_BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/genome-stratifications/v3.6/CHM13@all/Union/CHM13_alldifficultregions.bed.gz"
+
+TRUVARI_PARAMS: 
+  # BENCH: "--dup-to-ins --no-ref a --typeignore --sizemin 50 --sizefilt 30"
+  BENCH: "-r 2000 -C 5000 --pick ac --dup-to-ins --no-ref a --pctsize 0.5 --typeignore --sizemin 50 --sizefilt 30"
+  # BENCH: "-r 2000 -C 5000 --pick single --dup-to-ins --no-ref a --pctsize 0.5 --typeignore"
+  REFINE: "--align wfa --coords R --use-original-vcfs"
+
+RUN_SVEVAL: False
+SVEVAL:
+  eval: "geno" # 'call' for absence/presence, 'geno' if genotypes have to match
+
+REFERENCE: "CHM13"
+
+WHICH_TRUTH_SET_FOR_SVS: "GIAB_v5q_SVS"             # GIAB_CMRG_v1_SVS, GIAB_v0_6_Tier1
+WHICH_TRUTH_SET_FOR_SMALL_VARS: "GIAB_v5q_SVS"
+# CENSAT_FLANK: 10000
+
+CHM13:
+  FASTA: "/private/groups/migalab/references/CHM13/chm13v2.0.fa"
+  CHROM_SIZES: "/private/groups/migalab/references/CHM13/chm13v2.0.fa.fai"
+  FASTA_noY: "/private/groups/migalab/references/CHM13/chm13v2.0_noY.fa.gz"
+  STRATIFICATION: "/private/groups/migalab/shnegi/vg_anchors_project/references/genome-stratifications/v3.6/CHM13@all"
+  SIMPREP_BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/chm13_simpleRepeats.bed"
+  # CENSAT_BED: "/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/snarl_tree_builder_cpp/censat_merged_regions_5000kb_threshold.bed"
+  CENSAT_BED: "/private/groups/migalab/shnegi/vg_anchors_project/vg_anchors/snarl_tree_builder_cpp/chm13v2.0.cenSat.v2.0.bed"
+  # TRF_BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/vntr_annotations/chm13.bed"
+  LIFTOVER_CHAIN: "/private/groups/migalab/shnegi/vg_anchors_project/references/liftover_chains/hg002v1.1_to_CHM13v2.0.chain.gz"
+  GIAB_v5q_SVS:
+    VCF: "/private/groups/migalab/shnegi/vg_anchors_project/references/NIST_HG002_v5.0q/HG002_CHM13v2.0_v5.0q_stvar.vcf.gz"
+    BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/NIST_HG002_v5.0q/HG002_CHM13v2.0_v5.0q_stvar.benchmark.bed"
+
+GRCh38:
+  # FASTA: "/private/groups/migalab/references/GRCh38/GRCh38.p14.genome.fa"     #this one has ALT seqs. Can't find the latest no_alt GRCh38.p14 reference
+  FASTA: "/private/groups/migalab/shnegi/vg_anchors_project/test_lr_giraffe_assembly/results_hs/references/GCA_000001405.15_GRCh38_no_alt_analysis_set.fasta"
+  STRATIFICATION: "/private/groups/migalab/shnegi/vg_anchors_project/references/genome-stratifications/v3.6/GRCh38@all"
+  # TRF_BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/vntr_annotations/human_GRCh38_no_alt_analysis_set.trf.bed"
+  SIMPREP_BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/simpleRepeat_GRCh38.bed.gz"
+  LIFTOVER_CHAIN: "/private/groups/migalab/shnegi/vg_anchors_project/references/liftover_chains/hg002v1.1_to_GRCh38.chain.gz"
+  GIAB_v5q_SVS:
+    VCF: "/private/groups/migalab/shnegi/vg_anchors_project/references/NIST_HG002_v5.0q/HG002_GRCh38_v5.0q_stvar.vcf.gz"
+    BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/NIST_HG002_v5.0q/HG002_GRCh38_v5.0q_stvar.benchmark.bed"
+  GIAB_CMRG_v1_SVS: 
+    VCF: "/private/groups/migalab/shnegi/vg_anchors_project/references/NIST_CMRG_SV_v1_GRCh38/HG002_GRCh38_CMRG_SV_v1.00.vcf.gz"
+    BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/NIST_CMRG_SV_v1_GRCh38/HG002_GRCh38_CMRG_SV_v1.00.bed"
+  GIAB_SMV_v4_2_1:
+    VCF: "/private/groups/migalab/shnegi/vg_anchors_project/references/NIST_HG002_GRCh38_1_22_v4.2.1/HG002_GRCh38_1_22_v4.2.1_benchmark.vcf.gz"
+    BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/NIST_HG002_GRCh38_1_22_v4.2.1/HG002_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed"
+
+GRCh37:
+  FASTA: "/private/groups/migalab/shnegi/vg_anchors_project/references/hs37d5.fa.gz"
+  FAI: "/private/groups/migalab/shnegi/vg_anchors_project/references/hs37d5.fa.gz.fai"
+  # TRF_BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/vntr_annotations/human_hs37d5.trf.bed"
+  GIAB_v0_6_Tier1:
+    VCF: "/private/groups/migalab/shnegi/vg_anchors_project/references/GIAB_v0_6_Tier1_HG002_on_GRCh37/HG002_SVs_Tier1_v0.6.vcf.gz"
+    BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/GIAB_v0_6_Tier1_HG002_on_GRCh37/HG002_SVs_Tier1_v0.6.bed"
+  GIAB_v0_6_Tier2:
+    VCF: "/private/groups/migalab/shnegi/vg_anchors_project/references/GIAB_v0_6_Tier1_HG002_on_GRCh37/HG002_SVs_Tier1_v0.6.vcf.gz"
+    BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/GIAB_v0_6_Tier1_HG002_on_GRCh37/HG002_SVs_Tier2_v0.6.bed"
+  GIAB_v0_6_Tier1_plus_Tier2:
+    VCF: "/private/groups/migalab/shnegi/vg_anchors_project/references/GIAB_v0_6_Tier1_HG002_on_GRCh37/HG002_SVs_Tier1_v0.6.vcf.gz"
+    BED: "/private/groups/migalab/shnegi/vg_anchors_project/references/GIAB_v0_6_Tier1_HG002_on_GRCh37/HG002_SVs_Tier1plusTier2_v0.6.1.bed"
+
+
+####### WHOLE GENOME TESTS ########
+# One region per shasta2 version, so a new version never writes into, or reruns, another's results. A new
+# region has no per-chunk outputs: rule all then also runs the 94 per-chunk graph queries and vg-anchors.
+# For shasta2_default only, hardlink the reads as pga_default_c109c2d_autosomes.sh's run did and use its
+# targets + --allowed-rules.
+region_id: "chrom_level_SS_shasta2_c85a09d"
+# region_id: "chrom_level_SS_shasta2_c109c2d"
+# region_id: "chrom_level_SS_shasta2_c0421bd"
+# region_id: "chrom_level_SS_shasta2_a8bb0c9"
+# region_id: "chrom_level_SS_shasta2_34569fe_noRBH"
+# region_id: "chrom_level_SS_shasta2_fcad599"
+# region_id: "chrom_level_SS_shasta2_fe6cba1"
+# region_id: "chrom_level_SS_shasta2_fcad599_D_nonHOM"
+# region_id: "chrom_level_SS_shasta2_fcad599_D"
+# region_id: "chrom_level_SS_shasta2_62f55d89"
+# region_id: "chrom_level_SS"
+# region_id: "testing_SS"
+# region_id: "testing_SS_latest"
+# region_id: "testing_C"
+
+# HG002-aligned reads per chromosome, for shasta2-default (SHASTA2.default_reads: hg002_aligned). For E821:
+# Konstantinos's per-chromosome FASTQs from `minimap2 -ax lr:hqae --secondary=no` of all E821 reads to hg002v1.1
+# (E821_StdMix_FASTQ_TO_HG002_v1_1_lrhqae.bam), a read in a chromosome's file when its primary alignment is on that
+# chromosome (maternal or paternal), any MAPQ. Paolo's chr20 test set is the chr20 file.
+HG002_ALIGNED_READS:
+  E821:
+    fastq_dir: "/private/groups/migalab/kkyriaki/experiments/data/E821_StdMix"
+    fastq_glob: "E821_StdMix_{chromosome}:0-*.fastq"

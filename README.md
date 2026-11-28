@@ -1,5 +1,9 @@
 # Pangenome Guided Genome Assembly Workflow
 
+> **Archived branch.** This is the vg-anchors-based PGA workflow as last run (September 2026), kept for
+> reference. The current workflow, which builds anchors with `vg call`, is on the
+> [`master`](https://github.com/shlokanegi/pga_workflow/tree/master) branch. The main configuration of the last
+> runs is `config/config_ontR10_60x_shasta2_v3.yaml`.
 
 ## Directory Structure
 * `workflow/`: Contains the main Snakefile and rule files in `rules_Snakefile_parallel/`
