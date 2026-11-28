@@ -1,0 +1,55 @@
+# Changelog
+
+Newest entry first. Each entry says what changed and why. When a tool's version changes, the entry gives the new
+version with a link to its commit; the first entry lists every version in use.
+
+## 2026-11-27: the vg call workflow on master
+
+The workflow that builds anchors with `vg call` replaces the vg-anchors workflow on `master`. The vg-anchors workflow
+as last run (September 2026) is on branch
+[`vg-anchors-version`](https://github.com/shlokanegi/pga_workflow/tree/vg-anchors-version), tag `vg-anchors-final`.
+
+### Method: PGA cov 10
+
+[`configs/examples/pga_cov10.overlay.yaml`](configs/examples/pga_cov10.overlay.yaml), also the defaults of
+[`config.template.yaml`](config.template.yaml):
+
+- one whole-genome `vg call --read-likelihood --preset ont --phased --ploidy-preset chm13v2.XY --anchors-min-q 10`,
+  pin offsets moved to junctions, split per chromosome;
+- VNTR pruning `interiorH10A20S0`;
+- quality filter GQN ≥ 0.3 and reliability ≥ 8, fill anchors kept; coverage filter ≥ 10 reads;
+- shasta2 325b9ac with `patches/shasta2/325b9ac_bc1kmmpsc2pbx2pssd.diff`, the R10.4.1 pangenome conf and
+  `--min-anchor-graph-edge-coverage-fraction 0.15`.
+
+### Tool versions
+
+| Tool | Version | Used for |
+|---|---|---|
+| vg | [`8d3cc33ef`](https://github.com/vgteam/vg/commit/8d3cc33ef72e07616489279736fe9f4a0ab1043a), 2026-11-16, head of [vgteam/vg#5083](https://github.com/vgteam/vg/pull/5083) | `vg call`; reading the graph (`graph_vg_commit`) |
+| vg | [`8c884b1e3`](https://github.com/vgteam/vg/commit/8c884b1e3f3ea12aeba36bdd9a88569642b8c9d4), 2026-11-15, head of [vgteam/vg#5112](https://github.com/vgteam/vg/pull/5112) | input: haplotype index and sampling (`--preset model`) |
+| vg | [`9dd45124a`](https://github.com/vgteam/vg/commit/9dd45124ad5a846a177e8e21d03101cbadf15d23), 2026-11-13, master | input: Giraffe indexes and alignment |
+| shasta2 | [`325b9ac`](https://github.com/paoloshasta/shasta2/commit/325b9acdd3b0f3a504f8200767afe60a26c4b181), 2026-11-18, with [`patches/shasta2/325b9ac_bc1kmmpsc2pbx2pssd.diff`](patches/shasta2/325b9ac_bc1kmmpsc2pbx2pssd.diff) | assembly |
+| shasta2 conf | `conf/ONT-R10.4.1-sup5.0.0-40x-60kb-Q25-pangenome-2026.10.08.conf` as of shasta2 325b9ac | assembly settings |
+| shasta2 Python module | [`b2fe0b9`](https://github.com/paoloshasta/shasta2/commit/b2fe0b94a470f5c2b52bc12e7df0edcb6852628a), 2026-11-09, image `quay.io/shnegi/test-shasta2:b2fe0b9` | anchor conversion |
+| lassen | [`b30715b`](https://github.com/paoloshasta/lassen/commit/b30715b1fa53d0cc4d8d56b9fae1c69824204ac0), 2026-08-05 | scoring |
+| minimap2 | 2.31-r1302 | scoring |
+| samtools | 1.13 | read files, scoring |
+| abPOA | 1.5.6 | RBH modes only |
+| Snakemake | 7.28.3 | |
+| Python | 3.12.7 | |
+| R | 4.4.1 | anchor funnel plots |
+| Singularity CE | 3.10.3 | anchor conversion |
+
+### Changes
+
+- Anchors come from `vg call --anchors-out` on a haplotype-sampled graph instead of vg-anchors.
+- New steps: whole-genome or per-chromosome vg call, split per chromosome, reads per chromosome, VNTR pruning,
+  quality and coverage filters on vg call's site annotations, optional read-based het (RBH) anchors.
+- Every assembly is aligned to HG002 Q100 v1.1 and scored inside the workflow; `summary.tsv` has one row per
+  assembly.
+- The scripts the workflow runs are bundled in `scripts/`.
+- Site paths live in an untracked `config.yaml`, made from `config.template.yaml`. New keys: `tmp_dir` (scratch
+  when `$TMPDIR` is unset) and `partitions` (your cluster's partition names).
+- `submit_workflow.sh` takes overlays as arguments, `TARGETS=` for single files, and `--check` for a dry run.
+- The source of the shasta2 build (`patches/shasta2/`) and of the anchor-conversion image (`containers/`) are
+  included.

@@ -1,0 +1,173 @@
+# PGA workflow configuration template.
+#
+# Copy this file to config.yaml (untracked, since it holds your paths) and replace every /path/to/... with your own.
+# A run is config.yaml plus one or more overlays with the run's own settings, layered on it in order:
+#   snakemake -n --configfile config.yaml configs/my_run.overlay.yaml
+# Later files win. Lists are replaced; mappings are merged key by key, so an anchor set defined here would be part
+# of every run: define anchor sets in overlays. configs/examples/pga_cov10.overlay.yaml is the configuration of the
+# current PGA cov 10 assemblies, and the defaults below are the same method.
+#
+# Every combination of the sweep axes (vntr_prune_modes x rbh_modes x quals x macs x shasta2_params) on every
+# chromosome is one shasta2 assembly plus its alignment and metrics. Check the job count with a dry run (-n) first.
+
+run_name: "pga"      # results/<run_name>/, logs/<run_name>/ and benchmarks/<run_name>/
+chroms: [chr20]      # chromosomes to assemble and score (autosomes: the scoring needs both HG002 haplotypes)
+sample: HG002        # sample name in vg call's VCF and in the alignment file names
+
+
+# ---- anchor sets ---------------------------------------------------------------------------
+# Define them in overlays. Each entry:
+#   <name>:                 results folder name
+#     vg_commit: <sha>      vg build to call with (scripts/build_vg.sh <sha> installs it in vg_call.builds)
+#     vg_args:   "..."      vg call options, added after --read-likelihood
+#     wholegenome: true     one whole-genome vg call, cut into chromosomes (without it, one vg call per chromosome)
+#   or, for anchors made elsewhere:
+#     raw_tsv:   <file>     a vg call anchors TSV (--anchors-out) for one chromosome
+#     chrom:     <chrom>    the chromosome it covers
+#     vcf:       <file>     its VCF (only some quality-filter rescues need it)
+#   Optional: vntr_prune: <mode> prunes this set alone instead of through vntr_prune_modes;
+#             drop_anchors: <file of anchor names> (raw_tsv sets only).
+# vg call writes each pin offset as the base before the pin, while shasta2 wants the junction: run
+# scripts/fix_pin_offsets.py on every anchors TSV before the workflow converts it (docs/DETAILS.md, "Pin offsets").
+anchor_sets: {}
+
+
+# ---- sweep axes ----------------------------------------------------------------------------
+# VNTR anchor pruning: off | interior[H<n>][A<s>][S<n>] | P<n> (docs/DETAILS.md). Each mode other than off makes a
+# pruned copy <set>_vntr<Mode> of every anchor set; leave off out to drop the unpruned sets.
+vntr_prune_modes: [interiorH10A20S0]
+
+# norbh: vg call anchors only. rbh / rbhnobinom add read-based het (RBH) anchors (experimental; needs
+# vg_anchors_root and abpoa_bin).
+rbh_modes: [norbh]
+
+# Quality filter: keep anchors with GQN >= gqn and reliability >= rel (`none` = no threshold on that score).
+# keep_fill: true keeps vg call's fill anchors, which carry neither score. The other options (rescues, `combine: or`)
+# are listed at qual_tag() in the Snakefile; each adds a suffix to the folder name.
+quals:
+  - {gqn: 0.3, rel: 8.0, keep_fill: true}
+
+# Coverage filter: keep anchors with at least this many reads; one assembly per value. A named keep-list can stand in
+# for a number (cov_policies / cov_policy_dir; see "coverage policies" in the Snakefile).
+macs: [10]
+
+# shasta2 parameter sets, one assembly each. A set is a list of shasta2 options:
+#   flag   the option, passed as written          short  its label in the folder name
+#   value  omit for a switch                      tag    a short label to use for a path value
+# The folder name joins short + value in order; `name:` replaces it. Options given here override shasta2_conf.
+# Listing --create-pseudo-assembly (the conf already sets it) also aligns and scores Assembly-Pseudo.
+# `bin: <shasta2 binary>` runs one set with another binary (it then needs a `name:`).
+shasta2_params:
+  - name: s325pssdecf015
+    flags:
+      - {flag: --min-anchor-graph-edge-coverage-fraction, short: ecf, value: 0.15}
+
+
+# ---- inputs --------------------------------------------------------------------------------
+# Reads per chromosome ({chrom} filled in), shasta2's input. For a wholegenome set, point it at
+# <vgcall_dir>/<set>/chroms/{chrom}.reads.fasta: the workflow writes those from vg_call.full_reads_fasta, taking the
+# reads that chromosome's anchors name. reads_fasta_by_chrom: {chr20: <FASTA>} overrides it per chromosome.
+reads_fasta: /path/to/reads/{chrom}.fasta
+
+# Truth for scoring: HG002 Q100 v1.1 (<chrom>_MATERNAL / <chrom>_PATERNAL) and its cenSat annotation.
+reference:  /path/to/hg002v1.1.fasta
+fai:        /path/to/hg002v1.1.fasta.fai
+censat_bed: /path/to/hg002v1.1.cenSatv2.0.bed
+asm_preset: asm10    # names the alignment files; scripts/alignment_chain.sh aligns with minimap2 -x asm10
+
+# vg call. vgcall_dir holds each vg_commit set's calls (shared by every run that names the set) and the files made
+# from the graph (node ranges, VNTR walks), so a run on another graph needs its own vgcall_dir.
+vgcall_dir: results/vgcall
+vg_call:
+  builds:           /path/to/vg-builds                  # vg_<sha9> and vg_<sha9>.info, from scripts/build_vg.sh
+  graph:            /path/to/sampled_graph.gbz          # the haplotype-sampled graph, with the reference paths
+  reads_gaf_sorted: /path/to/reads_on_sampled_graph.sorted.gaf.gz
+  reads_gaf_index:  /path/to/reads_on_sampled_graph.sorted.gaf.gz.tbi   # tabix -p gaf
+  read_source:      tabix      # tabix: the sorted GAF through its index; gafbase: GBZ-base / GAF-base databases
+  gbz_base_bin_dir: /path/to/gbz-base/bin               # gbz-base and gaf-base (read_source: gafbase only)
+  full_reads_fasta: /path/to/reads.fasta                # all reads (wholegenome sets take each chromosome's from it)
+  ref_sample:       CHM13      # reference paths are <ref_sample>#0#<chrom>
+  graph_vg_commit:  8d3cc33ef  # vg build that reads the graph for node ranges and VNTR walks
+  threads:          64         # one vg call per chromosome (sets without wholegenome)
+  mem_mb:           200000
+  runtime:          720        # minutes
+  wholegenome_threads: 64      # the whole-genome call (wholegenome sets): 41 min, 158 GB for the PGA cov 10 call
+  wholegenome_mem_mb:  240000
+  wholegenome_runtime: 120
+  wholegenome_test:    false   # true: also time one whole-genome call for each per-chromosome set
+
+
+# ---- tools ---------------------------------------------------------------------------------
+# shasta2 325b9ac with patches/shasta2/325b9ac_bc1kmmpsc2pbx2pssd.diff (docs/DETAILS.md), and the pangenome conf
+# that ships with shasta2. The container converts anchor JSON into shasta2's binary format; its shasta2 Python
+# module must write the format the binary reads (containers/shasta2-convert/).
+shasta2_bin:       /path/to/shasta2_325b9ac_bc1kmmpsc2pbx2pssd
+shasta2_conf:      /path/to/shasta2/conf/ONT-R10.4.1-sup5.0.0-40x-60kb-Q25-pangenome-2026.10.08.conf
+shasta2_container: docker://quay.io/shnegi/test-shasta2:b2fe0b9
+singularity_binds:          # host folders the container must see (reads, results), as in singularity -B
+  - /path/to/data:/path/to/data
+minimap2:        /path/to/minimap2
+analyze_paf:     /path/to/analyzePaf
+lassen:          /path/to/lassen
+abpoa_bin:       /path/to/abpoa          # rbh modes only
+vg_anchors_root: /path/to/vg_anchors     # rbh modes only: a checkout of github.com/shlokanegi/vg_anchors
+
+# Bundled scripts, relative to the workflow folder (absolute paths also work).
+scripts:
+  find_rbh:          scripts/rbh/find_rbh_from_vgcall.py
+  filter_by_class:   scripts/rbh/filter_rbh_merged_by_class.py
+  verify_rbh:        scripts/rbh/verify_rbh_output.py
+  filter_by_meta:    scripts/anchor_json/filter_anchors_json_by_meta.py
+  filter_by_cov:     scripts/anchor_json/filter_anchors_json_by_coverage.py
+  tsv_to_json:       scripts/vgcall_anchors_to_json_pin.py   # names pins that share a node <snarl>@s<slot>@n<node>@p<pin>
+  clip_censat:       scripts/metrics/clip_censats_from_paf.py
+  paf_metrics:       scripts/metrics/paf_metrics.py
+  uncovered_bed:     scripts/metrics/emit_uncovered_bed.py
+  error_beds:        scripts/metrics/emit_error_beds.py
+  anchor_funnel:     scripts/metrics/anchor_funnel_stats.py
+  contig_censat_csv: scripts/contig_censat_bandage_csv.py
+  prune_anchors:     scripts/vntr/08_apply_drops.py
+  anchors_to_ref:    scripts/anchors_to_ref_bed_for_shasta2.py
+
+
+# ---- step parameters -----------------------------------------------------------------------
+# VNTR pruning. Each chromosome's CHM13 walk and node lengths are made from vg_call.graph.
+vntr_pruning:
+  scripts:    scripts/vntr
+  strata_dir: /path/to/genome-stratifications/v3.6/CHM13@all   # GIAB v3.6 CHM13 stratifications
+  array_bed:  /path/to/genome-stratifications/v3.6/CHM13@all/LowComplexity/CHM13_AllTandemRepeats_ge10001bp_slop5.bed.gz
+  censat_bed: /path/to/chm13v2.0.cenSat.v2.0.bed               # CHM13 cenSat (anchors are placed on CHM13)
+  threads:    16
+  min_span:   1000     # a VNTR cluster counts as long from this read or CHM13 span (bp); S<n> in a mode overrides it
+
+# RBH anchor detection (rbh modes only).
+rbh:
+  min_pair_reads: 2
+  min_reads: 6
+  min_gap: 10
+  min_allele_frac: 0.35
+  min_allele_reads: 3
+  max_other_frac: 0.10
+  min_anchor_reads: 2
+  sv_indel_min_bp: 30
+  max_interval_bp: 10000   # gaps between vg call sites longer than this are skipped (abPOA cost grows steeply)
+  binomial_pvalue_threshold: 0.05
+  threads: 16
+  mem_mb: 260000
+
+# Assembly scoring. Keep these identical across runs you compare.
+metrics:
+  censat_flank: 30000   # cenSat +/- this many bp is not scored
+  min_mapq: 1
+  min_contig_len: 10
+  min_mismatch_q: 20
+
+
+# ---- compute -------------------------------------------------------------------------------
+# Each rule asks for a logical partition: short, medium or long. compute_mode maps them to partition names:
+#   cpu    short / medium / long      gpu    all on gpu (CPU and memory only; no GPU is requested)
+#   long   all on long                medium all on medium
+# partitions: {short: <name>, medium: <name>, long: <name>} puts your cluster's names in place of those.
+compute_mode: cpu
+# partitions: {short: batch, medium: batch, long: batch}
+tmp_dir: /tmp   # node-local scratch when $TMPDIR is unset (staged reads, shasta2 runs, RBH, container pulls)

@@ -1,1 +1,0 @@
-/usr/bin/c++ -static CMakeFiles/pafAnalyzer.dir/pafAnalyzer.cpp.o -o pafAnalyzer 

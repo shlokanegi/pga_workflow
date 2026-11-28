@@ -1,7 +1,25 @@
-resources/
+# Run outputs
 results/
 logs/
+benchmarks/
 .snakemake/
-workflow/.snakemake/
-workflow/results*
-dockers/
+analysis/
+hg002-chr20-noclip-anchors/
+
+# Cluster-specific configuration: copy config.template.yaml to config.yaml and fill in your paths.
+# Run overlays, target lists and launchers stay local too, except the examples.
+config.yaml
+configs/*
+!configs/examples/
+
+# Backups and caches
+*.bak
+*.bak_*
+__pycache__/
+*.pyc
+
+# One-off helpers tied to our cluster (not part of the pipeline)
+scripts/thread_sweep.sh
+scripts/thread_sweep_summary.py
+scripts/rescore_existing_runs.sh
+scripts/uncovered_split_all.sh

@@ -1,0 +1,76 @@
+# PGA cov 10: the configuration of the current PGA assemblies (November 2026). Copy it, fill in the paths, and layer
+# it over your config.yaml:
+#   snakemake -n --configfile config.yaml configs/my_run.overlay.yaml
+#
+# Inputs it expects (made outside this workflow; docs/DETAILS.md, "Inputs"):
+#   - a haplotype-sampled graph with the CHM13 paths (vg haplotypes --preset model, 32 haplotypes, HG002 not in the
+#     panel), and the reads aligned with Giraffe to the same graph without the CHM13 paths, as a sorted, tabix-indexed
+#     GAF
+#   - all reads as one FASTA (each chromosome's reads are the ones its anchors name)
+#
+# The anchors: one whole-genome vg call (rule vg_call_wholegenome writes <vgcall_dir>/<set>/wholegenome/anchors.tsv).
+# Before the workflow goes on, move its pin offsets to junctions with scripts/fix_pin_offsets.py --drop-collisions
+# (docs/DETAILS.md, "Pin offsets"). For PGA cov 10 the call was made in the benchmarking workflow with the same vg
+# build and arguments (plus --mosaic-out, which the assembly does not use), pin-fixed, and placed there.
+#
+# Everything after the call (split, reads, conversion, VNTR pruning, filters, shasta2) renders exactly the commands
+# of the PGA cov 10 run, and the coverage filter keeps exactly its anchors on all 22 chromosomes.
+
+run_name: "pga_cov10"
+chroms: [chr1, chr2, chr3, chr4, chr5, chr6, chr7, chr8, chr9, chr10, chr11, chr12,
+         chr13, chr14, chr15, chr16, chr17, chr18, chr19, chr20, chr21, chr22]
+sample: HG002
+
+vgcall_dir: results/vgcall_pga_cov10   # the whole-genome call, its per-chromosome split and the graph-derived files
+
+vg_call:
+  graph:            /path/to/sampled_graph.gbz
+  reads_gaf_sorted: /path/to/reads_on_sampled_graph.sorted.gaf.gz
+  reads_gaf_index:  /path/to/reads_on_sampled_graph.sorted.gaf.gz.tbi
+  read_source:      tabix   # the sorted GAF through its tabix index
+  full_reads_fasta: /path/to/reads.fasta
+  ref_sample:       CHM13
+  graph_vg_commit:  8d3cc33ef
+  wholegenome_threads: 64
+  wholegenome_mem_mb:  240000
+  wholegenome_runtime: 120
+
+# One whole-genome vg call, split per chromosome.
+anchor_sets:
+  bmwg_v8d3cc33ef_minq10:
+    vg_commit: 8d3cc33ef
+    vg_args: "--preset ont --phased --ploidy-preset chm13v2.XY --anchors-min-q 10"
+    wholegenome: true
+
+# Each chromosome's reads, written by the workflow from full_reads_fasta.
+reads_fasta: results/vgcall_pga_cov10/bmwg_v8d3cc33ef_minq10/chroms/{chrom}.reads.fasta
+
+# Anchors TSV -> JSON, naming the pins that share a node apart (<snarl>@s<slot>@n<node>@p<pin>).
+scripts:
+  tsv_to_json: scripts/vgcall_anchors_to_json_pin.py
+
+rbh_modes: [norbh]
+vntr_prune_modes: [interiorH10A20S0]
+vntr_pruning:
+  array_bed:  /path/to/genome-stratifications/v3.6/CHM13@all/LowComplexity/CHM13_AllTandemRepeats_ge10001bp_slop5.bed.gz
+  censat_bed: /path/to/chm13v2.0.cenSat.v2.0.bed
+  threads: 16
+
+quals:
+  - {gqn: 0.3, rel: 8.0, keep_fill: true}
+macs: [10]   # "cov 10": keep anchors with >= 10 reads
+
+# shasta2 325b9ac with patches/shasta2/325b9ac_bc1kmmpsc2pbx2pssd.diff, and the pangenome conf.
+shasta2_bin:  /path/to/shasta2_325b9ac_bc1kmmpsc2pbx2pssd
+shasta2_conf: /path/to/shasta2/conf/ONT-R10.4.1-sup5.0.0-40x-60kb-Q25-pangenome-2026.10.08.conf
+shasta2_container: docker://quay.io/shnegi/test-shasta2:b2fe0b9   # anchor conversion only
+shasta2_params:
+  - name: s325pssdecf015
+    flags:
+      - {flag: --min-anchor-graph-edge-coverage-fraction, short: ecf, value: 0.15}
+      # To also align and score Assembly-Pseudo (the conf already writes it), add:
+      # - {flag: --create-pseudo-assembly, short: pseudo}
+
+rbh:
+  threads: 16
+  mem_mb: 260000
