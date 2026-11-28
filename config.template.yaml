@@ -98,8 +98,8 @@ vg_call:
 
 
 # ---- tools ---------------------------------------------------------------------------------
-# shasta2 325b9ac with patches/shasta2/325b9ac_bc1kmmpsc2pbx2pssd.diff (docs/DETAILS.md), and the pangenome conf
-# that ships with shasta2. The container converts anchor JSON into shasta2's binary format; its shasta2 Python
+# shasta2 built from github.com/shlokanegi/shasta2 at the commit CHANGELOG.md names (325b9ac plus our changes;
+# docs/DETAILS.md, "shasta2"), and the pangenome conf that ships with shasta2. The container converts anchor JSON into shasta2's binary format; its shasta2 Python
 # module must write the format the binary reads (containers/shasta2-convert/).
 shasta2_bin:       /path/to/shasta2_325b9ac_bc1kmmpsc2pbx2pssd
 shasta2_conf:      /path/to/shasta2/conf/ONT-R10.4.1-sup5.0.0-40x-60kb-Q25-pangenome-2026.10.08.conf

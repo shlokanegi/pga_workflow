@@ -43,7 +43,7 @@ current PGA assemblies; [CHANGELOG.md](CHANGELOG.md) lists every tool version wi
 | Anchors | `vg call` 8d3cc33ef: `--read-likelihood --preset ont --phased --ploidy-preset chm13v2.XY --anchors-min-q 10`, whole genome |
 | VNTR pruning | `interiorH10A20S0` |
 | Filters | GQN ≥ 0.3 and reliability ≥ 8 (fill anchors kept), then ≥ 10 reads per anchor |
-| Assembly | shasta2 325b9ac with [our patch](patches/shasta2/), conf `ONT-R10.4.1-sup5.0.0-40x-60kb-Q25-pangenome-2026.10.08`, `--min-anchor-graph-edge-coverage-fraction 0.15` |
+| Assembly | shasta2 325b9ac with our changes ([fork](https://github.com/shlokanegi/shasta2/tree/pga-325b9ac), commit `0ff150a`), conf `ONT-R10.4.1-sup5.0.0-40x-60kb-Q25-pangenome-2026.10.08`, `--min-anchor-graph-edge-coverage-fraction 0.15` |
 
 ## Requirements
 
@@ -52,7 +52,8 @@ current PGA assemblies; [CHANGELOG.md](CHANGELOG.md) lists every tool version wi
 - Python 3.9 or later with numpy, scipy and pysam; PyYAML for `scripts/build_vg.sh`. R with ggplot2, dplyr, tidyr,
   readr and scales for the anchor funnel plots.
 - vg, built with `scripts/build_vg.sh` at the commits in [CHANGELOG.md](CHANGELOG.md).
-- shasta2 325b9ac with [`patches/shasta2/`](patches/shasta2/) applied, and Singularity (or Apptainer) for the
+- shasta2 built from [our fork](https://github.com/shlokanegi/shasta2/tree/pga-325b9ac) at the commit in
+  [CHANGELOG.md](CHANGELOG.md) ([docs/DETAILS.md](docs/DETAILS.md#build)), and Singularity (or Apptainer) for the
   anchor-conversion image ([`containers/shasta2-convert/`](containers/shasta2-convert/)).
 - samtools, minimap2, [lassen](https://github.com/paoloshasta/lassen) and analyzePaf (a PAF statistics program from
   the shasta2 developers, not included here) for scoring.
@@ -144,8 +145,8 @@ workflow.
 
 ## Documentation
 
-- [docs/DETAILS.md](docs/DETAILS.md): inputs, each step and why it is there, the shasta2 patch, scoring, resources
-  and known limitations.
+- [docs/DETAILS.md](docs/DETAILS.md): inputs, each step and why it is there, our shasta2 changes, scoring,
+  resources and known limitations.
 - [CHANGELOG.md](CHANGELOG.md): what changed, when, and the exact version of every tool, with links.
 
 ## License

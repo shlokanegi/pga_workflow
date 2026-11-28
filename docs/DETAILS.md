@@ -188,30 +188,34 @@ rescues).
 
 ### Build
 
+Our changes to shasta2 are commits on branch `pga-325b9ac` of
+[shlokanegi/shasta2](https://github.com/shlokanegi/shasta2/tree/pga-325b9ac), a fork of shasta2 starting at 325b9ac.
+Build the commit that [CHANGELOG.md](../CHANGELOG.md) names:
+
 ```bash
-git clone https://github.com/paoloshasta/shasta2.git && cd shasta2
-git checkout 325b9acdd3b0f3a504f8200767afe60a26c4b181
-git apply /path/to/pga_workflow/patches/shasta2/325b9ac_bc1kmmpsc2pbx2pssd.diff
+git clone https://github.com/shlokanegi/shasta2.git && cd shasta2
+git checkout 0ff150a2b957c09b5052c14cddcc98afa5834f45
 mkdir ../shasta2-build && cd ../shasta2-build
 cmake ../shasta2 -DBUILD_PYTHON_MODULE=OFF && make all -j 16
 cp Executable/shasta2 /path/to/shasta2_325b9ac_bc1kmmpsc2pbx2pssd
 ```
 
-### The patch
+### Our changes
 
-[`patches/shasta2/325b9ac_bc1kmmpsc2pbx2pssd.diff`](../patches/shasta2/325b9ac_bc1kmmpsc2pbx2pssd.diff) changes
-three files of shasta2 325b9ac. Its parts were added one at a time, and the binary is named after them.
+They are in bubble cleanup and in the pseudo-assembly step, one commit each, and the binary is named after them:
 
-| Part | What it changes | Why |
-|---|---|---|
-| `bc1kmm` | Bubble cleanup merges two branches only when their lengths differ by at least 1 kb | Merging heterozygous STR bubbles (differences under 1 kb) broke phasing in the arms; copy-number bubbles in satellite arrays differ by whole units |
-| `psc2` | At the start of the pseudo-assembly step, each superbubble with at most 1 kb inside is replaced by its best-supported simple path (most anchors, then highest minimum coverage) | Pseudo-assembly paths ended at tiny unresolved tangles |
-| `pbx2` | At the end of the pseudo-assembly step, each remaining superbubble is linked through its best path; its other edges stay as separate segments | Pseudo contigs ended at unphased bubbles; no sequence is dropped |
-| `pss`, `psst` | Where the reads do not decide how a segment between two bubbles pairs its haplotypes, vg call's haplotype slots (`@s0` / `@s1` in anchor names) decide; reads win when they lead by at least one read and the other pairing has at most a fifth as many | In long homozygous stretches no read spans both bubbles, and shasta2 fell back on an arbitrary pairing; vg call phases through the panel |
-| `pssc` | The slot orientation is carried through chains of bubbles that hold no slot information themselves | Long homozygous stretches are several such decisions in a row |
-| `pssd` | A segment between two bubbles at the coverage of one branch (below 0.7 of the two branches' summed coverage) is attached to that haplotype only | Such a segment belongs to one parent; copying it into both haplotypes duplicated it falsely |
+- `bc1kmm`: bubble cleanup merges two branches only when their lengths differ by at least 1 kb, so heterozygous
+  STRs in the arms stay apart while copy-number bubbles in satellite arrays still merge.
+- `psc2`, `pbx2`: the pseudo-assembly no longer ends at small tangles and unphased bubbles; each is crossed by its
+  best-supported path, and the other edges stay as separate segments.
+- `pss`, `psst`, `pssc`: where the reads do not decide how a segment between two bubbles pairs its haplotypes, vg
+  call's haplotype slots (`@s0` / `@s1` in the anchor names) decide, carried through runs of uninformative bubbles.
+  In long homozygous stretches no read spans both bubbles, while vg call phases through the panel.
+- `pssd`: a segment at the coverage of one branch goes to that haplotype only, instead of being copied into both.
 
-The pseudo-assembly step also logs every pairing decision to `ShastaRun/PseudoPhasing-opt20.tsv`.
+[PGA_CHANGES.md](https://github.com/shlokanegi/shasta2/blob/pga-325b9ac/PGA_CHANGES.md) in the fork lists every
+commit with what it changes and why; the commit messages give the details. The pseudo-assembly step also logs every
+pairing decision to `ShastaRun/PseudoPhasing-opt20.tsv`.
 
 ### Configuration and run
 

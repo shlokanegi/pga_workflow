@@ -3,6 +3,21 @@
 Newest entry first. Each entry says what changed and why. When a tool's version changes, the entry gives the new
 version with a link to its commit; the first entry lists every version in use.
 
+## 2026-11-28
+
+### shasta2 from our fork
+
+Our changes to shasta2 are now commits on branch
+[`pga-325b9ac`](https://github.com/shlokanegi/shasta2/tree/pga-325b9ac) of a shasta2 fork, one commit per tested
+part, instead of a patch file here: they are still changing, and the fork keeps every version.
+[PGA_CHANGES.md](https://github.com/shlokanegi/shasta2/blob/pga-325b9ac/PGA_CHANGES.md) there says what each part
+changes and why. `patches/` is removed. The source is unchanged: the fork's commit is 325b9ac plus the former patch,
+file for file, plus that summary.
+
+| Tool | Version | Used for |
+|---|---|---|
+| shasta2 | [`0ff150a`](https://github.com/shlokanegi/shasta2/commit/0ff150a2b957c09b5052c14cddcc98afa5834f45), branch `pga-325b9ac`: [`325b9ac`](https://github.com/paoloshasta/shasta2/commit/325b9acdd3b0f3a504f8200767afe60a26c4b181) plus our changes | assembly |
+
 ## 2026-11-27: the vg call workflow on master
 
 The workflow that builds anchors with `vg call` replaces the vg-anchors workflow on `master`. The vg-anchors workflow
@@ -28,7 +43,7 @@ as last run (September 2026) is on branch
 | vg | [`8d3cc33ef`](https://github.com/vgteam/vg/commit/8d3cc33ef72e07616489279736fe9f4a0ab1043a), 2026-11-16, head of [vgteam/vg#5083](https://github.com/vgteam/vg/pull/5083) | `vg call`; reading the graph (`graph_vg_commit`) |
 | vg | [`8c884b1e3`](https://github.com/vgteam/vg/commit/8c884b1e3f3ea12aeba36bdd9a88569642b8c9d4), 2026-11-15, head of [vgteam/vg#5112](https://github.com/vgteam/vg/pull/5112) | input: haplotype index and sampling (`--preset model`) |
 | vg | [`9dd45124a`](https://github.com/vgteam/vg/commit/9dd45124ad5a846a177e8e21d03101cbadf15d23), 2026-11-13, master | input: Giraffe indexes and alignment |
-| shasta2 | [`325b9ac`](https://github.com/paoloshasta/shasta2/commit/325b9acdd3b0f3a504f8200767afe60a26c4b181), 2026-11-18, with [`patches/shasta2/325b9ac_bc1kmmpsc2pbx2pssd.diff`](patches/shasta2/325b9ac_bc1kmmpsc2pbx2pssd.diff) | assembly |
+| shasta2 | [`325b9ac`](https://github.com/paoloshasta/shasta2/commit/325b9acdd3b0f3a504f8200767afe60a26c4b181), 2026-11-18, with [`patches/shasta2/325b9ac_bc1kmmpsc2pbx2pssd.diff`](https://github.com/shlokanegi/pga_workflow/blob/62bca69b3465e2e5e5559f3b37a9f379877a670b/patches/shasta2/325b9ac_bc1kmmpsc2pbx2pssd.diff) | assembly |
 | shasta2 conf | `conf/ONT-R10.4.1-sup5.0.0-40x-60kb-Q25-pangenome-2026.10.08.conf` as of shasta2 325b9ac | assembly settings |
 | shasta2 Python module | [`b2fe0b9`](https://github.com/paoloshasta/shasta2/commit/b2fe0b94a470f5c2b52bc12e7df0edcb6852628a), 2026-11-09, image `quay.io/shnegi/test-shasta2:b2fe0b9` | anchor conversion |
 | lassen | [`b30715b`](https://github.com/paoloshasta/lassen/commit/b30715b1fa53d0cc4d8d56b9fae1c69824204ac0), 2026-08-05 | scoring |

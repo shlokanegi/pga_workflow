@@ -60,7 +60,7 @@ quals:
   - {gqn: 0.3, rel: 8.0, keep_fill: true}
 macs: [10]   # "cov 10": keep anchors with >= 10 reads
 
-# shasta2 325b9ac with patches/shasta2/325b9ac_bc1kmmpsc2pbx2pssd.diff, and the pangenome conf.
+# shasta2 from github.com/shlokanegi/shasta2 commit 0ff150a (325b9ac plus our changes), and the pangenome conf.
 shasta2_bin:  /path/to/shasta2_325b9ac_bc1kmmpsc2pbx2pssd
 shasta2_conf: /path/to/shasta2/conf/ONT-R10.4.1-sup5.0.0-40x-60kb-Q25-pangenome-2026.10.08.conf
 shasta2_container: docker://quay.io/shnegi/test-shasta2:b2fe0b9   # anchor conversion only
