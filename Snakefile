@@ -1,10 +1,11 @@
 # =====================================================================================
 # vg-call anchor-set testing workflow
 #
-#   [vg call at a vg_commit, one job per chromosome -> anchors TSV + VCF]
-#   raw vg-call anchors                                  per chromosome in `chroms`
-#     -> [RBH finding, +/- binomial reliability]        per anchor_set x rbh_mode
-#       -> quality filter (gqn / rel / RBH reliability)  x qual
+#   [vg call at a vg_commit: one job per chromosome, or one whole-genome job split per chromosome
+#    -> anchors TSV + VCF]
+#   raw vg-call anchors -> JSON                          per chromosome in `chroms`
+#     -> [VNTR pruning]                                  per anchor_set (vntr_prune_modes add pruned copies)
+#       -> quality filter (gqn / rel)                    x qual
 #         -> coverage filter (mac)                       x mac   (minimum reads, or a keep-list policy: mac<tag>,
 #                                                                 see "coverage policies" below)
 #           -> shasta2 ExternalAnchors
@@ -12,8 +13,7 @@
 #               -> align to HG002v1.1 -> metrics / uncovered BED / anchor funnel
 #
 # The path layout mirrors that nesting exactly, which is the point: every stage is shared by
-# everything downstream of it. One RBH run (~10 min) serves all quals; one quality-filtered JSON
-# serves all macs. Flattening the paths
+# everything downstream of it. One quality-filtered JSON serves all macs. Flattening the paths
 # into a single config tag would silently recompute each of those per leaf.
 #
 # Usage:
@@ -73,7 +73,7 @@ def _wf_path(p):
     return p if not p or os.path.isabs(p) else os.path.join(workflow.basedir, p)
 
 
-# Node-local scratch for jobs that stage files (vg call's reads, shasta2's run, RBH, the container pull):
+# Node-local scratch for jobs that stage files (vg call's reads, shasta2's run, the container pull):
 # $TMPDIR when the scheduler sets it, else config.yaml's tmp_dir.
 TMP_FALLBACK = str(config.get("tmp_dir") or "/tmp")
 
@@ -81,7 +81,6 @@ TMP_FALLBACK = str(config.get("tmp_dir") or "/tmp")
 ANCHOR_SETS = config["anchor_sets"]
 S = {k: _wf_path(v) for k, v in config["scripts"].items()}
 M = config["metrics"]
-RBH = config["rbh"]
 V = dict(config.get("vntr_pruning", {}))
 V["scripts"] = _wf_path(V.get("scripts", ""))
 # scripts/alignment_chain.sh takes its tools and reference from the environment
@@ -220,7 +219,7 @@ def graph_vg():
     return vg_bin(next(iter(VG_SETS)))
 
 # ---- VNTR pruning switch: vntr_prune_modes -------------------------------------------------
-# Like rbh_modes, but applied to the anchor-set list. [off] (the default) leaves every set as
+# A sweep axis over the anchor sets. [off] (the default) leaves every set as
 # configured. Each other mode adds a pruned copy `<set>_vntr<Mode>` of every set that does not
 # already prune itself (interior -> _vntrInterior, interiorH10 -> _vntrInteriorH10, P25 -> _vntrP25);
 # leaving `off` out drops the
@@ -279,7 +278,7 @@ def vg_commit_of(aset):
 def aset_vcf(aset, chrom):
     """vg-call VCF of an anchor set on one chromosome. A vg_commit set's is cut from its whole-genome VCF;
     a raw_tsv set's is its `vcf:` if given, else the single *.vcf next to its raw_tsv. Needed only by the
-    homozygous-anchor quals (keep_hom / desert_rescue), so a missing VCF is an error only when one of those runs."""
+    quals with sv_rescue, so a missing VCF is an error only when one of those runs."""
     spec = source_spec(aset)
     if spec.get("vg_commit"):
         return f"{VGCALL}/{DERIVED_FROM.get(aset, aset)}/chroms/{chrom}.vcf"
@@ -292,10 +291,26 @@ def aset_vcf(aset, chrom):
 
 DERIVED_RE = "|".join(re.escape(_k) for _k in sorted(DERIVED_FROM, key=len, reverse=True)) or "$^"
 
-VALID_RBH_MODES = ("norbh", "rbh", "rbhnobinom")
-for m in config["rbh_modes"]:
-    if m not in VALID_RBH_MODES:
-        raise WorkflowError(f"rbh_mode {m!r} not one of {VALID_RBH_MODES}")
+# ---- removed 2026-11-28: read-based het (RBH) anchors -----------------------------------------
+# vg call now does what the RBH step did, so the step, its options and its code are gone, and with them the
+# <rbh mode> folder level of the results paths. A config that still asks for RBH stops here instead of running
+# without it.
+if any(str(_m) != "norbh" for _m in (config.get("rbh_modes") or [])):
+    raise WorkflowError(f"rbh_modes {config['rbh_modes']} asks for read-based het (RBH) anchors, which this workflow "
+                        f"no longer makes (removed 2026-11-28; vg call makes them itself). Delete rbh_modes.")
+for _q in config["quals"]:
+    _gone = [_k for _k in ("sparse_rescue", "keep_missing_gqn", "keep_hom", "desert_rescue") if _q.get(_k)]
+    if _gone:
+        raise WorkflowError(f"quals entry {_q}: {', '.join(_gone)} worked only with the RBH modes, removed 2026-11-28")
+# A run made before then has that folder (norbh, rbh or rbhnobinom) under anchors/ and asm/. This version would not
+# see its results and would redo them beside them, so it refuses the run: start a new run_name. Commit b2a8ded of
+# this workflow is the last that runs the old layout.
+_old_layout = sorted(_p for _s in ("anchors", "asm") for _m in ("norbh", "rbh", "rbhnobinom")
+                     for _p in glob.glob(f"{RESULTS}/*/*/{_s}/{_m}"))
+if _old_layout:
+    raise WorkflowError(f"{RESULTS} has results in the layout from before 2026-11-28 (e.g. {_old_layout[0]}), whose "
+                        f"<rbh mode> folder this version no longer has. Use a new run_name; commit b2a8ded runs "
+                        f"the old layout.")
 
 
 
@@ -306,27 +321,15 @@ def qual_tag(q):
     g = "NONE" if str(q["gqn"]).lower() == "none" else str(q["gqn"])
     r = "NONE" if str(q["rel"]).lower() == "none" else str(q["rel"])
     tag = f"gqn{g}_rel{r}"
-    if str(q.get("combine", "and")).lower() == "or":   # keep an anchor when gqn OR rel passes (norbh only)
+    if str(q.get("combine", "and")).lower() == "or":   # keep an anchor when gqn OR rel passes
         tag += "_or"
     svr = q.get("sv_rescue")
-    if svr:   # {min_len: 50, min_reads: 3} -> _svr50r3: put back het SV sites' anchors after the filters (norbh only)
+    if svr:   # {min_len: 50, min_reads: 3} -> _svr50r3: put back het SV sites' anchors after the filters
         tag += f"_svr{int(svr.get('min_len', 50))}r{int(svr.get('min_reads', 3))}"
-    sr = q.get("sparse_rescue")
-    if sr:   # {min_n: 6, max_dist: 10000} -> _sr6d10k (rbh mode only; see filter_rbh_merged_by_class.py)
-        d = int(sr.get("max_dist", 10000))
-        dist = str(d // 1000) + "k" if d % 1000 == 0 else str(d)
-        tag += "_sr" + str(int(sr.get("min_n", 6))) + "d" + dist
-    if q.get("keep_missing_gqn"):   # keep vg-call anchors with gqn '.' whose reliability passes (rbh mode only)
-        tag += "_keepdot"
-    if q.get("keep_hom"):   # {vcf: <vg-call VCF>}: keep every homozygous-snarl anchor regardless of gqn/rel (rbh mode only)
-        tag += "_keephom"
-    dr = q.get("desert_rescue")
-    if dr:   # true | {min_step: 20000, vcf, exclude}: rescue dropped homozygous anchors only inside long anchor-free steps
-        tag += "_desert" + str(int((dr if isinstance(dr, dict) else {}).get("min_step", 20000)) // 1000) + "k"
     lsr = q.get("long_step_rescue")
-    if lsr:   # true | {min_step: 5000}: put back dropped homozygous anchors inside steps > min_step after the filters (norbh only)
+    if lsr:   # true | {min_step: 5000}: put back dropped homozygous anchors inside steps > min_step after the filters
         tag += "_lsr" + str(int((lsr if isinstance(lsr, dict) else {}).get("min_step", 5000)) // 1000) + "k"
-    if q.get("keep_fill"):   # true: keep vg-call v10 fill anchors (snarl fill<node>.<pin>, no gqn/rel) past the gqn/rel filter (norbh only)
+    if q.get("keep_fill"):   # true: keep vg-call v10 fill anchors (snarl fill<node>.<pin>, no gqn/rel) past the gqn/rel filter
         tag += "_fill"
     cmc = q.get("cen_min_cov")
     if cmc:   # {min: 5, nodes: <node list>} -> _cen5: the coverage filter keeps anchors on the listed nodes with >= min reads
@@ -473,7 +476,6 @@ wildcard_constraints:
     chrom=r"[^/]+",
     vgset=r"[^/]+",
     aset=r"[^/]+",
-    rbh=r"norbh|rbh|rbhnobinom",
     qual=r"[^/]+",
     # a number (minimum reads per anchor) or a declared coverage-policy tag (COV_POLICIES); r"\d+" when none is declared
     mac=r"\d+" + "".join("|" + re.escape(_t) for _t in sorted(COV_POLICIES, key=len, reverse=True)),
@@ -488,10 +490,10 @@ def set_chrom_pairs():
 
 
 def all_points():
-    """One entry per assembly: (chrom, aset, rbh, qual, mac, shasta)."""
-    for (chrom, aset), rbh, qtag, mac, sname in product(
-            set_chrom_pairs(), config["rbh_modes"], QUAL_BY_TAG, config["macs"], SHASTA_BY_NAME):
-        yield dict(chrom=chrom, aset=aset, rbh=rbh, qual=qtag, mac=mac, shasta=sname)
+    """One entry per assembly: (chrom, aset, qual, mac, shasta)."""
+    for (chrom, aset), qtag, mac, sname in product(
+            set_chrom_pairs(), QUAL_BY_TAG, config["macs"], SHASTA_BY_NAME):
+        yield dict(chrom=chrom, aset=aset, qual=qtag, mac=mac, shasta=sname)
 
 
 all_assemblies = all_points
@@ -499,13 +501,13 @@ all_assemblies = all_points
 
 def point_out(p, rel):
     """A file inside one assembly's alignment directory (aln/.../<shasta>/raw/)."""
-    return (f"{RESULTS}/{p['chrom']}/{p['aset']}/aln/{p['rbh']}/{p['qual']}/mac{p['mac']}/"
+    return (f"{RESULTS}/{p['chrom']}/{p['aset']}/aln/{p['qual']}/mac{p['mac']}/"
             f"{p['shasta']}/raw/{rel}")
 
 
 def asm_out(p, rel):
     """A file inside one assembly's asm/ directory."""
-    return f"{RESULTS}/{p['chrom']}/{p['aset']}/asm/{p['rbh']}/{p['qual']}/mac{p['mac']}/{p['shasta']}/{rel}"
+    return f"{RESULTS}/{p['chrom']}/{p['aset']}/asm/{p['qual']}/mac{p['mac']}/{p['shasta']}/{rel}"
 
 
 def makes_pseudo(shasta):
@@ -520,7 +522,7 @@ def pseudo_points():
 
 def pseudo_out(p, rel):
     """A file inside one pseudo-assembly's alignment directory (aln/.../<shasta>/pseudo/)."""
-    return (f"{RESULTS}/{p['chrom']}/{p['aset']}/aln/{p['rbh']}/{p['qual']}/mac{p['mac']}/"
+    return (f"{RESULTS}/{p['chrom']}/{p['aset']}/aln/{p['qual']}/mac{p['mac']}/"
             f"{p['shasta']}/pseudo/{rel}")
 
 
@@ -535,7 +537,7 @@ rule all:
         [pseudo_out(p, f"metrics/{f}") for p in pseudo_points()
          for f in ("metrics.tsv", "uncovered.bed", "mismatches.bed", "indels.bed")],
         [asm_out(p, "ShastaRun/Assembly-Pseudo-NoSequence.gfa") for p in pseudo_points()],
-        [f"{RESULTS}/{p['chrom']}/{p['aset']}/funnel/{p['rbh']}__{p['qual']}__mac{p['mac']}.tsv"
+        [f"{RESULTS}/{p['chrom']}/{p['aset']}/funnel/{p['qual']}__mac{p['mac']}.tsv"
          for p in all_points()],
         [f"{RESULTS}/{chrom}/{aset}/funnel/anchor_funnel.png" for chrom, aset in set_chrom_pairs()],
         [asm_out(p, f"anchor_annotations/all_anchors_{config['asm_preset']}.tsv")
@@ -989,8 +991,8 @@ rule read_lengths:
     vgcall_anchors_to_json.py needs this to put offsets in the `anchor_oriented` frame: a
     strand-1 offset is reflected to (length - 1 - offset), which is what makes the JSON's
     coordinates mean the same thing on both strands. Without --read-lengths the converter emits
-    the `as_sequenced` frame instead, and every consumer downstream (RBH adapter included)
-    refuses that frame rather than silently reflecting twice.
+    the `as_sequenced` frame instead, and every consumer downstream refuses that frame rather
+    than silently reflecting twice.
 
     Derived from the READ SET, not from any anchor version, so one file serves every anchor set
     on this chromosome.
@@ -1013,10 +1015,17 @@ def anchor_src(aset):
 
     A set is pruned by either an explicit `drop_anchors:` list, or `vntr_prune: interior | P<n>`,
     which makes the workflow find the VNTR anchors itself (rules vntr_detect + vntr_droplist).
-    Pruning happens right after conversion and BEFORE RBH finding, so RBH, the reliability filter
-    and everything downstream treat the pruned set like any other anchor set.
+    Pruning happens right after conversion, so the filters and everything downstream treat the
+    pruned set like any other anchor set.
     """
     return "pruned" if (ANCHOR_SETS[aset].get("drop_anchors") or vntr_mode(aset)) else "raw"
+
+
+def src_triple(w):
+    """The anchors the quality filter starts from: anchors/raw/, or anchors/pruned/ for a pruned set."""
+    d = f"{RESULTS}/{w.chrom}/{w.aset}/anchors/{anchor_src(w.aset)}"
+    return {"jsonl": f"{d}/anchors.jsonl", "anchor_meta": f"{d}/anchors.anchor_meta.tsv",
+            "meta_json": f"{d}/anchors.meta.json"}
 
 
 localrules: link_raw_anchors, contig_censat_csv
@@ -1068,7 +1077,7 @@ rule tsv_to_json:
 # =====================================================================================
 # In long tandem repeats, reads place the same vg-call anchor whole repeat units apart and shasta2
 # assembles through those wrong placements. These rules find such anchors from the set's RAW
-# anchors alone (no filter output is used, so this can sit before RBH), and write the list that
+# anchors alone (no filter output is used, so this sits before the filters), and write the list that
 # prune_raw removes. Enabled per set with `vntr_prune:`; on chr20 `interior` works best.
 VNTR_DIR = f"{RESULTS}/{{chrom}}/{{aset}}/vntr"
 
@@ -1232,145 +1241,12 @@ rule prune_raw:
 
 
 # =====================================================================================
-# 1. RBH finding (or pass-through)
+# 1. quality filter (gqn / reliability)
 # =====================================================================================
-def rbh_command(w, input, output, threads):
-    """norbh symlinks the source triple through; rbh/rbhnobinom run the RBH engine.
-
-    Symlink rather than copy: the source JSON is ~730 MB and every downstream stage reads it
-    once. `-f` because Snakemake does not clear outputs before a rerun.
-
-    Returns the command WITHOUT its log redirect -- the rule wraps it in `( ... ) > {log}`,
-    because a params function cannot see `log`.
-    """
-    out_prefix = os.path.splitext(output.jsonl)[0]
-    if w.rbh == "norbh":
-        # readlink -f: a symlink's relative target resolves against the LINK's directory, not the
-        # cwd, so `ln -s results/a/raw/x results/a/norbh/x` would be dangling. Absolute targets.
-        return (
-            f"mkdir -p $(dirname {output.jsonl}) && "
-            f"ln -sf $(readlink -f {input.jsonl}) {output.jsonl} && "
-            f"ln -sf $(readlink -f {input.anchor_meta}) {output.anchor_meta} && "
-            f"ln -sf $(readlink -f {input.meta_json}) {output.meta_json} && "
-            # A no-RBH run has no sites file; emit a header-only one so the qual-filter rule can
-            # take it as a uniform input instead of branching its input function on rbh_mode.
-            f"printf 'site_id\\tis_reliable\\tcorrected_pvalue\\n' > {output.reliable}"
-        )
-    binom = "--run-binomial-reliability-checking" if w.rbh == "rbh" else ""
-    return (
-        f"VG_ANCHORS_ROOT={config['vg_anchors_root']} python3 {S['find_rbh']} "
-        f"--anchors-jsonl {input.jsonl} --anchor-meta {input.anchor_meta} "
-        f"--meta-json {input.meta_json} --reads-fasta {reads_fasta(w.chrom)} "
-        f"--out-prefix {out_prefix} "
-        # RBH["threads"], not the scheduler's {threads}: a dry-run renders {threads} as 1, which made
-        # every existing RBH output look "params changed" (recorded with 32) and queued a rebuild.
-        # The rule's `threads:` directive is RBH["threads"] too, so the real value is identical.
-        f"--threads {RBH['threads']} --abpoa-binary {config['abpoa_bin']} "
-        f"--tmp-dir ${{TMPDIR:-{TMP_FALLBACK}}}/rbh_{w.chrom}_{w.aset}_{w.rbh}_$$ "
-        f"--min-pair-reads {RBH['min_pair_reads']} --min-reads {RBH['min_reads']} "
-        f"--min-gap {RBH['min_gap']} --min-allele-frac {RBH['min_allele_frac']} "
-        f"--min-allele-reads {RBH['min_allele_reads']} --max-other-frac {RBH['max_other_frac']} "
-        f"--min-anchor-reads {RBH['min_anchor_reads']} "
-        f"--sv-indel-min-bp {RBH['sv_indel_min_bp']} "
-        f"--max-interval-bp {RBH['max_interval_bp']} "
-        f"--binomial-pvalue-threshold {RBH['binomial_pvalue_threshold']} "
-        f"{binom} && "
-        # rbhnobinom writes no reliable_sites.tsv; make one so the DAG shape is identical.
-        f"( [ -s {output.reliable} ] || "
-        f"printf 'site_id\\tis_reliable\\tcorrected_pvalue\\n' > {output.reliable} )"
-    )
-
-
-rule prepare_anchors:
-    """Anchor set as handed to the quality filter: either the raw vg-call set, or it plus RBH."""
-    output:
-        jsonl       = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/anchors.jsonl",
-        anchor_meta = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/anchors.anchor_meta.tsv",
-        meta_json   = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/anchors.meta.json",
-        reliable    = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/anchors.reliable_sites.tsv",
-    input:
-        jsonl       = lambda w: f"{RESULTS}/{w.chrom}/{w.aset}/anchors/{anchor_src(w.aset)}/anchors.jsonl",
-        anchor_meta = lambda w: f"{RESULTS}/{w.chrom}/{w.aset}/anchors/{anchor_src(w.aset)}/anchors.anchor_meta.tsv",
-        meta_json   = lambda w: f"{RESULTS}/{w.chrom}/{w.aset}/anchors/{anchor_src(w.aset)}/anchors.meta.json",
-    params:
-        cmd = rbh_command,
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/prepare_anchors_{{rbh}}.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/prepare_anchors_{{rbh}}.tsv",
-    threads: RBH["threads"]
-    resources:
-        mem_mb = RBH.get("mem_mb", 400000), runtime = 480, slurm_partition = PART["long"],
-    shell:
-        "( {params.cmd} ) > {log} 2>&1"
-
-
-rule verify_rbh:
-    """Non-blocking sanity report on an RBH set: journey invariant, conservation, strand frame.
-
-    Not an input to anything -- it is a report, and a failure here should be read, not silently
-    stop the sweep. Build it explicitly when you want it.
-    """
-    output:
-        f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/verify.txt",
-    input:
-        merged = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/anchors.jsonl",
-        meta   = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/anchors.anchor_meta.tsv",
-        orig   = lambda w: f"{RESULTS}/{w.chrom}/{w.aset}/anchors/{anchor_src(w.aset)}/anchors.jsonl",
-    params:
-        stats = lambda w, input: os.path.splitext(input.merged)[0] + ".rbh_pair_stats.tsv",
-    resources:
-        mem_mb = 64000, runtime = 120, slurm_partition = PART["medium"],
-    shell:
-        "python3 {S[verify_rbh]} --merged-jsonl {input.merged} --merged-meta {input.meta} "
-        "--original-jsonl {input.orig} "
-        "$( [ -s {params.stats} ] && echo --pair-stats {params.stats} ) > {output} 2>&1 || true"
-
-
-# =====================================================================================
-# 2. quality filter (gqn / reliability, class-aware when RBH is present)
-# =====================================================================================
-def sparse_args(q, chrom):
-    """Extra class-aware-filter args for a qual with `sparse_rescue:` (empty otherwise, so existing quals'
-    commands are unchanged). Rescues rejected RBH sites with a perfect partner in het-sparse stretches."""
-    sr = q.get("sparse_rescue")
-    if not sr:
-        return ""
-    return (f" --sparse-rescue --sparse-min-n {int(sr.get('min_n', 6))} --sparse-max-dist {int(sr.get('max_dist', 10000))}"
-            f" --read-lengths {RESULTS}/{chrom}/read_lengths.tsv")
-
-
-def keepdot_args(q, aset, chrom):
-    """Extra class-aware-filter args (empty when unused, so existing quals' commands are unchanged):
-    keep_missing_gqn: true                  -> --keep-missing-gqn
-    keep_hom: true | {vcf: ...}             -> --keep-hom-vcf <VCF>
-    desert_rescue: {min_step: 20000, ...}   -> --desert-rescue-vcf <VCF> --desert-min-step ... --read-lengths ...
-    <VCF> is the qual's own `vcf:` if given, else the anchor set's (anchor_sets.<set>.vcf, or the one *.vcf
-    next to its raw_tsv)."""
-    def vcf_for(opt):
-        v = opt.get("vcf") if isinstance(opt, dict) else None
-        v = v or aset_vcf(aset, chrom)
-        if not v:
-            raise ValueError(f"anchor set {aset}: needs a vg-call VCF for keep_hom/desert_rescue -- add `vcf:` under "
-                             f"anchor_sets.{DERIVED_FROM.get(aset, aset)} (found none, or several, next to its raw_tsv)")
-        return v
-    out = " --keep-missing-gqn" if q.get("keep_missing_gqn") else ""
-    if q.get("keep_hom"):
-        out += f" --keep-hom-vcf {vcf_for(q['keep_hom'])}"
-    dr = q.get("desert_rescue")
-    if dr:
-        dr = dr if isinstance(dr, dict) else {}
-        out += (f" --desert-rescue-vcf {vcf_for(dr)} --desert-min-step {int(dr.get('min_step', 20000))}"
-                f" --read-lengths {RESULTS}/{chrom}/read_lengths.tsv" + (f" --desert-exclude {dr['exclude']}" if dr.get("exclude") else ""))
-    return out
-
-
 def qual_command(w, input, output):
-    """Three genuinely different filters, picked by rbh_mode -- see config.yaml's rbh_modes note.
-
-    The distinction that matters: an RBH anchor has no gqn/reliability at all (it was never
-    genotyped by vg-call, so those columns are '.'). Only the class-aware filter can threshold
-    vg-call anchors on gqn/rel while judging RBH anchors on their own binomial statistic.
+    """Keep the anchors whose site has gqn >= the qual's gqn and reliability >= its rel
+    (scripts/anchor_json/filter_anchors_json_by_meta.py); `none` drops that threshold, and `none` for both passes
+    the anchors through as symlinks.
 
     Returns the command WITHOUT its log redirect (params functions cannot see `log`).
     """
@@ -1379,18 +1255,8 @@ def qual_command(w, input, output):
     combine = str(q.get("combine", "and")).lower()
     if combine not in ("and", "or"):
         raise ValueError(f"qual {w.qual}: combine must be 'and' or 'or', not {q['combine']!r}")
-    if q.get("sv_rescue") and w.rbh != "norbh":
-        raise ValueError(f"qual {w.qual}: sv_rescue only works with rbh_mode 'norbh', not '{w.rbh}'")
-    if q.get("long_step_rescue") and w.rbh != "norbh":
-        raise ValueError(f"qual {w.qual}: long_step_rescue only works with rbh_mode 'norbh', not '{w.rbh}'")
     if q.get("long_step_rescue") and q.get("sv_rescue"):
         raise ValueError(f"qual {w.qual}: give sv_rescue or long_step_rescue, not both")
-    if combine == "or" and w.rbh != "norbh":
-        # the class-aware filter has no OR, and rbhnobinom's --missing pass would keep every gqn '.' anchor
-        raise ValueError(f"qual {w.qual}: combine 'or' only works with rbh_mode 'norbh', not '{w.rbh}'")
-    if q.get("keep_fill") and w.rbh != "norbh":
-        # only filter_anchors_json_by_meta.py has --always-keep; the class-aware filter would drop fill anchors (gqn '.')
-        raise ValueError(f"qual {w.qual}: keep_fill only works with rbh_mode 'norbh', not '{w.rbh}'")
     out_prefix = os.path.splitext(output.jsonl)[0]
     rm = f"rm -f {output.jsonl} {output.anchor_meta} {output.meta_json}"   # filters refuse to overwrite
 
@@ -1402,55 +1268,33 @@ def qual_command(w, input, output):
                 f"ln -sf $(readlink -f {input.anchor_meta}) {output.anchor_meta} && "
                 f"ln -sf $(readlink -f {input.meta_json}) {output.meta_json}")
 
-    if w.rbh == "rbh":
-        # class-aware: vg-call on gqn/rel, RBH on its binomial is_reliable
-        args = []
-        if gqn != "none":
-            args.append(f"--min-gqn {q['gqn']}")
-        if rel != "none":
-            args.append(f"--min-reliability {q['rel']}")
-        return (f"{rm} && python3 {S['filter_by_class']} --in-json {input.jsonl} "
-                f"--anchor-meta {input.anchor_meta} --reliable-sites {input.reliable} "
-                f"--out-prefix {out_prefix} {' '.join(args)}" + sparse_args(q, w.chrom) + keepdot_args(q, w.aset, w.chrom))
-
-    extra = [k for k in ("sparse_rescue", "keep_missing_gqn", "keep_hom", "desert_rescue") if q.get(k)]
-    if extra:   # these live in the class-aware filter only; elsewhere they would be silently ignored
-        raise ValueError(f"qual {w.qual}: {', '.join(extra)} only work with rbh_mode 'rbh', not '{w.rbh}'")
-
-    # norbh, or rbhnobinom (no binomial statistic exists to judge RBH anchors by).
-    # --missing pass is REQUIRED for rbhnobinom or every RBH anchor is dropped for having
-    # gqn='.'; it means "keep all RBH anchors unconditionally", which is the honest reading.
     mins = []
     if gqn != "none":
         mins.append(f"--min gqn={q['gqn']}")
     if rel != "none":
         mins.append(f"--min reliability={q['rel']}")
-    missing = "pass" if w.rbh == "rbhnobinom" else "fail"
     # keep_fill: vg-call v10 fill anchors (points every ~1 kb in unbranched stretches, e.g. centromeric arrays) have
     # no site quality (gqn, reliability '.'), so --missing fail would drop every one; keep them all here (the mac
     # filter still applies) while site anchors are thresholded exactly as without it.
     return (f"{rm} && python3 {S['filter_by_meta']} --in-json {input.jsonl} "
-            f"--out-prefix {out_prefix} {' '.join(mins)} --missing {missing}"
+            f"--out-prefix {out_prefix} {' '.join(mins)} --missing fail"
             + (" --combine or" if combine == "or" else "")
             + (" --always-keep snarl=fill" if q.get("keep_fill") else ""))
 
 
 rule filter_quality:
     output:
-        jsonl       = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/{{qual}}/qual.jsonl",
-        anchor_meta = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/{{qual}}/qual.anchor_meta.tsv",
-        meta_json   = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/{{qual}}/qual.meta.json",
+        jsonl       = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/qual.jsonl",
+        anchor_meta = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/qual.anchor_meta.tsv",
+        meta_json   = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/qual.meta.json",
     input:
-        jsonl       = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/anchors.jsonl",
-        anchor_meta = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/anchors.anchor_meta.tsv",
-        meta_json   = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/anchors.meta.json",
-        reliable    = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/anchors.reliable_sites.tsv",
+        unpack(src_triple),
     params:
         cmd = qual_command,
     log:
-        f"{LOGS}/{{chrom}}/{{aset}}/filter_quality_{{rbh}}_{{qual}}.log",
+        f"{LOGS}/{{chrom}}/{{aset}}/filter_quality_{{qual}}.log",
     benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/filter_quality_{{rbh}}_{{qual}}.tsv",
+        f"{BENCH}/{{chrom}}/{{aset}}/filter_quality_{{qual}}.tsv",
     resources:
         mem_mb = 120000, runtime = 240, slurm_partition = PART["medium"],
     shell:
@@ -1458,7 +1302,7 @@ rule filter_quality:
 
 
 # =====================================================================================
-# 3. coverage filter (mac) + shasta2 conversion
+# 2. coverage filter (mac) + shasta2 conversion
 # =====================================================================================
 def sv_rescue_inputs(w):
     """A qual with `sv_rescue:` also reads the triple the filters started from and the anchor set's VCF; one with
@@ -1467,8 +1311,8 @@ def sv_rescue_inputs(w):
     q = QUAL_BY_TAG[w.qual]
     if not (q.get("sv_rescue") or q.get("long_step_rescue")):
         return {}
-    src = {"src_jsonl": f"{RESULTS}/{w.chrom}/{w.aset}/anchors/{w.rbh}/anchors.jsonl",
-           "src_meta": f"{RESULTS}/{w.chrom}/{w.aset}/anchors/{w.rbh}/anchors.anchor_meta.tsv"}
+    t = src_triple(w)
+    src = {"src_jsonl": t["jsonl"], "src_meta": t["anchor_meta"]}
     if q.get("long_step_rescue"):
         if not vntr_mode(w.aset):
             raise ValueError(f"anchor set {w.aset}: long_step_rescue needs a VNTR-pruned set (it reads vntr/anchors_scored.tsv)")
@@ -1548,20 +1392,20 @@ def coverage_command(w, input, output):
 
 rule filter_coverage:
     output:
-        jsonl       = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/{{qual}}/mac{{mac}}/mac.jsonl",
-        anchor_meta = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/{{qual}}/mac{{mac}}/mac.anchor_meta.tsv",
-        meta_json   = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/{{qual}}/mac{{mac}}/mac.meta.json",
+        jsonl       = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/mac.jsonl",
+        anchor_meta = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/mac.anchor_meta.tsv",
+        meta_json   = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/mac.meta.json",
     input:
         unpack(sv_rescue_inputs),
         unpack(cov_policy_inputs),
-        jsonl = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/{{qual}}/qual.jsonl",
-        meta  = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/{{qual}}/qual.anchor_meta.tsv",
+        jsonl = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/qual.jsonl",
+        meta  = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/qual.anchor_meta.tsv",
     params:
         cmd = coverage_command,
     log:
-        f"{LOGS}/{{chrom}}/{{aset}}/filter_coverage_{{rbh}}_{{qual}}_mac{{mac}}.log",
+        f"{LOGS}/{{chrom}}/{{aset}}/filter_coverage_{{qual}}_mac{{mac}}.log",
     benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/filter_coverage_{{rbh}}_{{qual}}_mac{{mac}}.tsv",
+        f"{BENCH}/{{chrom}}/{{aset}}/filter_coverage_{{qual}}_mac{{mac}}.tsv",
     resources:
         mem_mb = 120000, runtime = 240, slurm_partition = PART["medium"],
     shell:
@@ -1593,18 +1437,18 @@ rule pull_container:
 
 rule convert_to_shasta2:
     output:
-        data  = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/{{qual}}/mac{{mac}}/shasta2_anchors.data",
-        names = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/{{qual}}/mac{{mac}}/shasta2_anchors-Names.data",
+        data  = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/shasta2_anchors.data",
+        names = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/shasta2_anchors-Names.data",
     input:
-        jsonl  = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/{{qual}}/mac{{mac}}/mac.jsonl",
+        jsonl  = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/mac.jsonl",
         sif    = f"{RESULTS}/shasta2.sif",
     params:
         prefix = lambda w, output: output.data[: -len(".data")],
         reads  = lambda w: reads_fasta(w.chrom),
     log:
-        f"{LOGS}/{{chrom}}/{{aset}}/convert_{{rbh}}_{{qual}}_mac{{mac}}.log",
+        f"{LOGS}/{{chrom}}/{{aset}}/convert_{{qual}}_mac{{mac}}.log",
     benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/convert_{{rbh}}_{{qual}}_mac{{mac}}.tsv",
+        f"{BENCH}/{{chrom}}/{{aset}}/convert_{{qual}}_mac{{mac}}.tsv",
     resources:
         mem_mb = 120000, runtime = 240, slurm_partition = PART["medium"],
     shell:
@@ -1622,11 +1466,11 @@ rule anchors_from_json:
     Needed by the hom/het funnel's in_assembly stage. The container's convert step does not emit it.
     """
     output:
-        f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/{{qual}}/mac{{mac}}/AnchorsFromJson.csv",
+        f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/AnchorsFromJson.csv",
     input:
-        jsonl = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/{{qual}}/mac{{mac}}/mac.jsonl",
+        jsonl = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/mac.jsonl",
     benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/anchors_from_json_{{rbh}}_{{qual}}_mac{{mac}}.tsv",
+        f"{BENCH}/{{chrom}}/{{aset}}/anchors_from_json_{{qual}}_mac{{mac}}.tsv",
     resources:
         mem_mb = 120000, runtime = 120, slurm_partition = PART["medium"],
     shell:
@@ -1644,26 +1488,26 @@ print(f"wrote {{len(data)}} rows")
 
 
 # =====================================================================================
-# 4. shasta2 assembly
+# 3. shasta2 assembly
 # =====================================================================================
 rule shasta2_assembly:
     output:
-        fasta   = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{rbh}}/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/Assembly-Final.fasta",
-        details = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{rbh}}/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/AssemblyDetails-Final.csv",
+        fasta   = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/Assembly-Final.fasta",
+        details = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/AssemblyDetails-Final.csv",
     input:
-        data  = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/{{qual}}/mac{{mac}}/shasta2_anchors.data",
-        names = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/{{qual}}/mac{{mac}}/shasta2_anchors-Names.data",
+        data  = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/shasta2_anchors.data",
+        names = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/shasta2_anchors-Names.data",
     params:
         anchors    = lambda w, input: input.data[: -len(".data")],
         extra      = lambda w: shasta_args(SHASTA_BY_NAME[w.shasta]),
         bin        = lambda w: shasta_bin(SHASTA_BY_NAME[w.shasta]),
         outdir     = lambda w, output: os.path.dirname(os.path.dirname(output.fasta)),
-        scratch_id = lambda w: f"{w.chrom}_{w.aset}_{w.rbh}_{w.qual}_mac{w.mac}_{w.shasta}",
+        scratch_id = lambda w: f"{w.chrom}_{w.aset}_{w.qual}_mac{w.mac}_{w.shasta}",
         reads      = lambda w: reads_fasta(w.chrom),
     log:
-        f"{LOGS}/{{chrom}}/{{aset}}/shasta2_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}.log",
+        f"{LOGS}/{{chrom}}/{{aset}}/shasta2_{{qual}}_mac{{mac}}_{{shasta}}.log",
     benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/shasta2_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}.tsv",
+        f"{BENCH}/{{chrom}}/{{aset}}/shasta2_{{qual}}_mac{{mac}}_{{shasta}}.tsv",
     threads: 16
     resources:
         mem_mb = 400000, runtime = 720, slurm_partition = PART["long"],
@@ -1719,20 +1563,20 @@ rule anchors_to_ref:
     name rather than a bare numeric id.
     """
     output:
-        tsv        = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{rbh}}/{{qual}}/mac{{mac}}/{{shasta}}/anchor_annotations/all_anchors_{config['asm_preset']}.tsv",
-        bed        = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{rbh}}/{{qual}}/mac{{mac}}/{{shasta}}/anchor_annotations/all_anchors_{config['asm_preset']}.bed",
-        sorted_bed = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{rbh}}/{{qual}}/mac{{mac}}/{{shasta}}/anchor_annotations/all_anchors_{config['asm_preset']}.sorted.bed",
+        tsv        = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/anchor_annotations/all_anchors_{config['asm_preset']}.tsv",
+        bed        = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/anchor_annotations/all_anchors_{config['asm_preset']}.bed",
+        sorted_bed = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/anchor_annotations/all_anchors_{config['asm_preset']}.sorted.bed",
     input:
         script           = S["anchors_to_ref"],
-        assembly_details = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{rbh}}/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/AssemblyDetails-Final.csv",
-        paf              = lambda w: (f"{RESULTS}/{w.chrom}/{w.aset}/aln/{w.rbh}/{w.qual}/mac{w.mac}/{w.shasta}/raw/"
+        assembly_details = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/AssemblyDetails-Final.csv",
+        paf              = lambda w: (f"{RESULTS}/{w.chrom}/{w.aset}/aln/{w.qual}/mac{w.mac}/{w.shasta}/raw/"
                                        f"{config['sample']}_{w.aset}_{w.chrom}_ZOOMED_shasta_to_hg002_"
                                        f"minimap_{config['asm_preset']}.paf"),
-        anchors_from_json = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/{{qual}}/mac{{mac}}/AnchorsFromJson.csv",
+        anchors_from_json = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/AnchorsFromJson.csv",
     log:
-        f"{LOGS}/{{chrom}}/{{aset}}/anchors_to_ref_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}.log",
+        f"{LOGS}/{{chrom}}/{{aset}}/anchors_to_ref_{{qual}}_mac{{mac}}_{{shasta}}.log",
     benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/anchors_to_ref_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}.tsv",
+        f"{BENCH}/{{chrom}}/{{aset}}/anchors_to_ref_{{qual}}_mac{{mac}}_{{shasta}}.tsv",
     resources:
         mem_mb = 16000, runtime = 60, slurm_partition = PART["medium"],
     shell:
@@ -1756,41 +1600,41 @@ rule contig_censat_csv:
     assembly's contigs. Extra columns (cenSat bp, fraction, classes, alignments) show up as Bandage labels.
     """
     output:
-        csv = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{rbh}}/{{qual}}/mac{{mac}}/{{shasta}}/contig_censat_bandage.csv",
+        csv = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/contig_censat_bandage.csv",
     input:
         script = S["contig_censat_csv"],
-        fasta  = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{rbh}}/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/Assembly-Final.fasta",
-        paf    = lambda w: (f"{RESULTS}/{w.chrom}/{w.aset}/aln/{w.rbh}/{w.qual}/mac{w.mac}/{w.shasta}/raw/"
+        fasta  = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/Assembly-Final.fasta",
+        paf    = lambda w: (f"{RESULTS}/{w.chrom}/{w.aset}/aln/{w.qual}/mac{w.mac}/{w.shasta}/raw/"
                             f"{config['sample']}_{w.aset}_{w.chrom}_ZOOMED_shasta_to_hg002_"
                             f"minimap_{config['asm_preset']}.paf"),
         censat = config["censat_bed"],
     params:
         flank = M["censat_flank"],
     log:
-        f"{LOGS}/{{chrom}}/{{aset}}/contig_censat_csv_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}.log",
+        f"{LOGS}/{{chrom}}/{{aset}}/contig_censat_csv_{{qual}}_mac{{mac}}_{{shasta}}.log",
     benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/contig_censat_csv_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}.tsv",
+        f"{BENCH}/{{chrom}}/{{aset}}/contig_censat_csv_{{qual}}_mac{{mac}}_{{shasta}}.tsv",
     shell:
         "python3 {input.script} --fasta {input.fasta} --paf {input.paf} --censat-bed {input.censat} "
         "--flank {params.flank} --out {output.csv} > {log} 2>&1"
 
 
 # =====================================================================================
-# 5. alignment to HG002v1.1
+# 4. alignment to HG002v1.1
 # =====================================================================================
 rule align_assembly:
     output:
-        paf = (f"{RESULTS}/{{chrom}}/{{aset}}/aln/{{rbh}}/{{qual}}/mac{{mac}}/{{shasta}}/raw/"
+        paf = (f"{RESULTS}/{{chrom}}/{{aset}}/aln/{{qual}}/mac{{mac}}/{{shasta}}/raw/"
                f"{config['sample']}_{{aset}}_{{chrom}}_ZOOMED_shasta_to_hg002_"
                f"minimap_{config['asm_preset']}.paf"),
     input:
-        asm = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{rbh}}/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/Assembly-Final.fasta",
+        asm = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/Assembly-Final.fasta",
     params:
         outdir = lambda w, output: os.path.dirname(output.paf),
     log:
-        f"{LOGS}/{{chrom}}/{{aset}}/align_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}_raw.log",
+        f"{LOGS}/{{chrom}}/{{aset}}/align_{{qual}}_mac{{mac}}_{{shasta}}_raw.log",
     benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/align_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}_raw.tsv",
+        f"{BENCH}/{{chrom}}/{{aset}}/align_{{qual}}_mac{{mac}}_{{shasta}}_raw.tsv",
     threads: 8
     resources:
         mem_mb = 60000, runtime = 360, slurm_partition = PART["medium"],
@@ -1800,10 +1644,10 @@ rule align_assembly:
 
 
 # =====================================================================================
-# 6. metrics
+# 5. metrics
 # =====================================================================================
 def point_paf(w):
-    return (f"{RESULTS}/{w.chrom}/{w.aset}/aln/{w.rbh}/{w.qual}/mac{w.mac}/{w.shasta}/raw/"
+    return (f"{RESULTS}/{w.chrom}/{w.aset}/aln/{w.qual}/mac{w.mac}/{w.shasta}/raw/"
             f"{config['sample']}_{w.aset}_{w.chrom}_ZOOMED_shasta_to_hg002_"
             f"minimap_{config['asm_preset']}.paf")
 
@@ -1811,7 +1655,7 @@ def point_paf(w):
 # Per-run outputs: each shasta2 assembly's alignment gets its own metrics/ dir holding the
 # metrics TSV and the three BEDs, so everything about one run sits together. summary.tsv
 # aggregates across them.
-RUNDIR = (f"{RESULTS}/{{chrom}}/{{aset}}/aln/{{rbh}}/{{qual}}/mac{{mac}}/{{shasta}}/raw")
+RUNDIR = (f"{RESULTS}/{{chrom}}/{{aset}}/aln/{{qual}}/mac{{mac}}/{{shasta}}/raw")
 
 
 rule metrics:
@@ -1824,9 +1668,9 @@ rule metrics:
         censat_flank = M["censat_flank"],
         vg_commit    = lambda w: vg_commit_of(w.aset),
     log:
-        f"{LOGS}/{{chrom}}/{{aset}}/metrics_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}_raw.log",
+        f"{LOGS}/{{chrom}}/{{aset}}/metrics_{{qual}}_mac{{mac}}_{{shasta}}_raw.log",
     benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/metrics_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}_raw.tsv",
+        f"{BENCH}/{{chrom}}/{{aset}}/metrics_{{qual}}_mac{{mac}}_{{shasta}}_raw.tsv",
     resources:
         mem_mb = 32000, runtime = 120, slurm_partition = PART["medium"],
     shell:
@@ -1834,10 +1678,10 @@ rule metrics:
         "--censat-bed {config[censat_bed]} --chrom {wildcards.chrom} "
         "--censat-flank {params.censat_flank} --min-mapq {M[min_mapq]} "
         "--min-contig-len {M[min_contig_len]} --min-mismatch-q {M[min_mismatch_q]} "
-        "--label {wildcards.chrom}__{wildcards.aset}__{wildcards.rbh}__{wildcards.qual}__mac{wildcards.mac}__"
+        "--label {wildcards.chrom}__{wildcards.aset}__{wildcards.qual}__mac{wildcards.mac}__"
         "{wildcards.shasta}__raw "
         "--extra-col chrom={wildcards.chrom} --extra-col anchor_set={wildcards.aset} "
-        "--extra-col vg_commit={params.vg_commit} --extra-col rbh_mode={wildcards.rbh} "
+        "--extra-col vg_commit={params.vg_commit} "
         "--extra-col qual={wildcards.qual} --extra-col mac={wildcards.mac} "
         "--extra-col shasta2={wildcards.shasta} --extra-col polish=raw "   # polish column kept: existing metrics.tsv and aggregate_summary.py use it
         "--out {output} > {log} 2>&1"
@@ -1852,9 +1696,9 @@ rule uncovered_bed:
         # tracked by the params rerun trigger: changing metrics.censat_flank re-scores every run
         censat_flank = M["censat_flank"],
     log:
-        f"{LOGS}/{{chrom}}/{{aset}}/uncovered_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}_raw.log",
+        f"{LOGS}/{{chrom}}/{{aset}}/uncovered_{{qual}}_mac{{mac}}_{{shasta}}_raw.log",
     benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/uncovered_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}_raw.tsv",
+        f"{BENCH}/{{chrom}}/{{aset}}/uncovered_{{qual}}_mac{{mac}}_{{shasta}}_raw.tsv",
     resources:
         mem_mb = 32000, runtime = 120, slurm_partition = PART["medium"],
     shell:
@@ -1889,9 +1733,9 @@ rule error_beds:
         prefix = lambda w, output: os.path.join(os.path.dirname(output.mismatches), "errors"),
         censat_flank = M["censat_flank"],
     log:
-        f"{LOGS}/{{chrom}}/{{aset}}/errorbeds_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}_raw.log",
+        f"{LOGS}/{{chrom}}/{{aset}}/errorbeds_{{qual}}_mac{{mac}}_{{shasta}}_raw.log",
     benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/errorbeds_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}_raw.tsv",
+        f"{BENCH}/{{chrom}}/{{aset}}/errorbeds_{{qual}}_mac{{mac}}_{{shasta}}_raw.tsv",
     resources:
         mem_mb = 32000, runtime = 120, slurm_partition = PART["medium"],
     shell:
@@ -1905,7 +1749,7 @@ rule error_beds:
 
 
 # =====================================================================================
-# 6b. pseudo-assemblies
+# 5b. pseudo-assemblies
 # =====================================================================================
 # With --create-pseudo-assembly, shasta2 also writes ShastaRun/Assembly-Pseudo.fasta beside the final
 # assembly. It is evaluated exactly as the final one is (the alignment chain, with lassen, then the
@@ -1915,11 +1759,11 @@ rule error_beds:
 # Assembly-Pseudo.fasta is not an output of shasta2_assembly, because only some parameter sets write
 # it. The alignment depends on Assembly-Final.fasta instead, which the same shasta2 run writes, and
 # checks that the pseudo-assembly is there before aligning it.
-PSEUDO_RUNDIR = (f"{RESULTS}/{{chrom}}/{{aset}}/aln/{{rbh}}/{{qual}}/mac{{mac}}/{{shasta}}/pseudo")
+PSEUDO_RUNDIR = (f"{RESULTS}/{{chrom}}/{{aset}}/aln/{{qual}}/mac{{mac}}/{{shasta}}/pseudo")
 
 
 def point_paf_pseudo(w):
-    return (f"{RESULTS}/{w.chrom}/{w.aset}/aln/{w.rbh}/{w.qual}/mac{w.mac}/{w.shasta}/pseudo/"
+    return (f"{RESULTS}/{w.chrom}/{w.aset}/aln/{w.qual}/mac{w.mac}/{w.shasta}/pseudo/"
             f"{config['sample']}_{w.aset}_{w.chrom}_ZOOMED_shasta_to_hg002_"
             f"minimap_{config['asm_preset']}.paf")
 
@@ -1929,14 +1773,14 @@ rule align_assembly_pseudo:
         paf = (f"{PSEUDO_RUNDIR}/{config['sample']}_{{aset}}_{{chrom}}_ZOOMED_shasta_to_hg002_"
                f"minimap_{config['asm_preset']}.paf"),
     input:
-        final = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{rbh}}/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/Assembly-Final.fasta",
+        final = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/Assembly-Final.fasta",
     params:
         asm    = lambda w, input: os.path.join(os.path.dirname(input.final), "Assembly-Pseudo.fasta"),
         outdir = lambda w, output: os.path.dirname(output.paf),
     log:
-        f"{LOGS}/{{chrom}}/{{aset}}/align_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.log",
+        f"{LOGS}/{{chrom}}/{{aset}}/align_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.log",
     benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/align_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.tsv",
+        f"{BENCH}/{{chrom}}/{{aset}}/align_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.tsv",
     threads: 8
     resources:
         # the final assemblies' alignment chain took ~10 min and peaked at 18.2-18.7 GB (minimap2's
@@ -1955,15 +1799,15 @@ rule align_assembly_pseudo:
 # writes only an estimated LN:i: for the long pseudo-contigs.
 rule pseudo_nosequence_gfa:
     output:
-        f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{rbh}}/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/Assembly-Pseudo-NoSequence.gfa",
+        f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/Assembly-Pseudo-NoSequence.gfa",
     input:
-        final = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{rbh}}/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/Assembly-Final.fasta",
+        final = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/Assembly-Final.fasta",
         script = "scripts/gfa_to_nosequence.py",
     params:
         gfa   = lambda w, input: os.path.join(os.path.dirname(input.final), "Assembly-Pseudo.gfa"),
         fasta = lambda w, input: os.path.join(os.path.dirname(input.final), "Assembly-Pseudo.fasta"),
     log:
-        f"{LOGS}/{{chrom}}/{{aset}}/pseudo_nosequence_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}.log",
+        f"{LOGS}/{{chrom}}/{{aset}}/pseudo_nosequence_{{qual}}_mac{{mac}}_{{shasta}}.log",
     resources:
         mem_mb = 1000, runtime = 10, slurm_partition = PART["short"],
     shell:
@@ -1983,9 +1827,9 @@ rule metrics_pseudo:
         censat_flank = M["censat_flank"],
         vg_commit    = lambda w: vg_commit_of(w.aset),
     log:
-        f"{LOGS}/{{chrom}}/{{aset}}/metrics_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.log",
+        f"{LOGS}/{{chrom}}/{{aset}}/metrics_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.log",
     benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/metrics_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.tsv",
+        f"{BENCH}/{{chrom}}/{{aset}}/metrics_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.tsv",
     resources:
         # seconds on one PAF
         mem_mb = 4000, runtime = 15, slurm_partition = PART["medium"],
@@ -1994,10 +1838,10 @@ rule metrics_pseudo:
         "--censat-bed {config[censat_bed]} --chrom {wildcards.chrom} "
         "--censat-flank {params.censat_flank} --min-mapq {M[min_mapq]} "
         "--min-contig-len {M[min_contig_len]} --min-mismatch-q {M[min_mismatch_q]} "
-        "--label {wildcards.chrom}__{wildcards.aset}__{wildcards.rbh}__{wildcards.qual}__mac{wildcards.mac}__"
+        "--label {wildcards.chrom}__{wildcards.aset}__{wildcards.qual}__mac{wildcards.mac}__"
         "{wildcards.shasta}__pseudo "
         "--extra-col chrom={wildcards.chrom} --extra-col anchor_set={wildcards.aset} "
-        "--extra-col vg_commit={params.vg_commit} --extra-col rbh_mode={wildcards.rbh} "
+        "--extra-col vg_commit={params.vg_commit} "
         "--extra-col qual={wildcards.qual} --extra-col mac={wildcards.mac} "
         "--extra-col shasta2={wildcards.shasta} --extra-col polish=pseudo "
         "--out {output} > {log} 2>&1"
@@ -2009,9 +1853,9 @@ use rule uncovered_bed as uncovered_bed_pseudo with:
     input:
         paf = point_paf_pseudo,
     log:
-        f"{LOGS}/{{chrom}}/{{aset}}/uncovered_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.log",
+        f"{LOGS}/{{chrom}}/{{aset}}/uncovered_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.log",
     benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/uncovered_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.tsv",
+        f"{BENCH}/{{chrom}}/{{aset}}/uncovered_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.tsv",
     resources:
         mem_mb = 4000, runtime = 15, slurm_partition = PART["medium"],
 
@@ -2024,9 +1868,9 @@ use rule error_beds as error_beds_pseudo with:
     input:
         paf = point_paf_pseudo,
     log:
-        f"{LOGS}/{{chrom}}/{{aset}}/errorbeds_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.log",
+        f"{LOGS}/{{chrom}}/{{aset}}/errorbeds_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.log",
     benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/errorbeds_{{rbh}}_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.tsv",
+        f"{BENCH}/{{chrom}}/{{aset}}/errorbeds_{{qual}}_mac{{mac}}_{{shasta}}_pseudo.tsv",
     resources:
         mem_mb = 4000, runtime = 15, slurm_partition = PART["medium"],
 
@@ -2038,28 +1882,28 @@ rule anchor_funnel:
     healthy while the het signal that actually drives phasing has been filtered away.
     """
     output:
-        f"{RESULTS}/{{chrom}}/{{aset}}/funnel/{{rbh}}__{{qual}}__mac{{mac}}.tsv",
+        f"{RESULTS}/{{chrom}}/{{aset}}/funnel/{{qual}}__mac{{mac}}.tsv",
     input:
-        merged = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/anchors.anchor_meta.tsv",
-        qual   = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/{{qual}}/qual.anchor_meta.tsv",
-        mac    = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{rbh}}/{{qual}}/mac{{mac}}/mac.anchor_meta.tsv",
+        merged = lambda w: src_triple(w)["anchor_meta"],
+        qual   = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/qual.anchor_meta.tsv",
+        mac    = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/mac.anchor_meta.tsv",
     params:
         raw = lambda w: raw_tsv(w.aset, w.chrom),
         # pruned sets report the pruning as its own stage, first, so the funnel shows it
         pruned = lambda w: (f"--stage 'vntr_pruned={RESULTS}/{w.chrom}/{w.aset}/anchors/pruned/anchors.anchor_meta.tsv'"
                             if anchor_src(w.aset) == "pruned" else ""),
     log:
-        f"{LOGS}/{{chrom}}/{{aset}}/funnel_{{rbh}}_{{qual}}_mac{{mac}}.log",
+        f"{LOGS}/{{chrom}}/{{aset}}/funnel_{{qual}}_mac{{mac}}.log",
     benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/funnel_{{rbh}}_{{qual}}_mac{{mac}}.tsv",
+        f"{BENCH}/{{chrom}}/{{aset}}/funnel_{{qual}}_mac{{mac}}.tsv",
     resources:
         mem_mb = 64000, runtime = 240, slurm_partition = PART["medium"],
     shell:
         # No --run-dir: the in_assembly stage needs AnchorsFromJson.csv beside
-        # ShastaRun/AssemblyDetails-Final.csv, but this funnel is per (rbh,qual,mac) and is
+        # ShastaRun/AssemblyDetails-Final.csv, but this funnel is per (qual,mac) and is
         # shared across shasta2 param sets, so there is no single assembly to point at. Stages
         # stop at "handed to the assembler", which is what the filter comparison is about.
-        "python3 {S[anchor_funnel]} --label {wildcards.rbh}__{wildcards.qual}__mac{wildcards.mac} "
+        "python3 {S[anchor_funnel]} --label {wildcards.qual}__mac{wildcards.mac} "
         "--raw-tsv {params.raw} {params.pruned} "
         "--stage 'anchors={input.merged}' --stage 'qual={input.qual}' "
         "--stage 'mac{wildcards.mac}={input.mac}' --out {output} > {log} 2>&1"
@@ -2076,7 +1920,7 @@ rule funnel_plot:
         png  = f"{RESULTS}/{{chrom}}/{{aset}}/funnel/anchor_funnel.png",
         tidy = f"{RESULTS}/{{chrom}}/{{aset}}/funnel/anchor_funnel.tidy.tsv",
     input:
-        lambda w: sorted({f"{RESULTS}/{w.chrom}/{w.aset}/funnel/{p['rbh']}__{p['qual']}__mac{p['mac']}.tsv"
+        lambda w: sorted({f"{RESULTS}/{w.chrom}/{w.aset}/funnel/{p['qual']}__mac{p['mac']}.tsv"
                           for p in all_points() if p["aset"] == w.aset and p["chrom"] == w.chrom}),
     params:
         prefix = lambda w, output: output.png[: -len(".png")],
@@ -2097,7 +1941,7 @@ rule summary:
         metrics = ([point_out(p, "metrics/metrics.tsv") for p in all_points()]
                    + [pseudo_out(p, "metrics/metrics.tsv") for p in pseudo_points()]),
         funnels = [f"{RESULTS}/{p['chrom']}/{p['aset']}/funnel/"
-                   f"{p['rbh']}__{p['qual']}__mac{p['mac']}.tsv" for p in all_points()],
+                   f"{p['qual']}__mac{p['mac']}.tsv" for p in all_points()],
     log:
         f"{LOGS}/summary.log",
     benchmark:

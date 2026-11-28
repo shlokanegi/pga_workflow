@@ -7,7 +7,7 @@
 # of every run: define anchor sets in overlays. configs/examples/pga_cov10.overlay.yaml is the configuration of the
 # current PGA cov 10 assemblies, and the defaults below are the same method.
 #
-# Every combination of the sweep axes (vntr_prune_modes x rbh_modes x quals x macs x shasta2_params) on every
+# Every combination of the sweep axes (vntr_prune_modes x quals x macs x shasta2_params) on every
 # chromosome is one shasta2 assembly plus its alignment and metrics. Check the job count with a dry run (-n) first.
 
 run_name: "pga"      # results/<run_name>/, logs/<run_name>/ and benchmarks/<run_name>/
@@ -36,10 +36,6 @@ anchor_sets: {}
 # VNTR anchor pruning: off | interior[H<n>][A<s>][S<n>] | P<n> (docs/DETAILS.md). Each mode other than off makes a
 # pruned copy <set>_vntr<Mode> of every anchor set; leave off out to drop the unpruned sets.
 vntr_prune_modes: [interiorH10A20S0]
-
-# norbh: vg call anchors only. rbh / rbhnobinom add read-based het (RBH) anchors (experimental; needs
-# vg_anchors_root and abpoa_bin).
-rbh_modes: [norbh]
 
 # Quality filter: keep anchors with GQN >= gqn and reliability >= rel (`none` = no threshold on that score).
 # keep_fill: true keeps vg call's fill anchors, which carry neither score. The other options (rescues, `combine: or`)
@@ -109,14 +105,9 @@ singularity_binds:          # host folders the container must see (reads, result
 minimap2:        /path/to/minimap2
 analyze_paf:     /path/to/analyzePaf
 lassen:          /path/to/lassen
-abpoa_bin:       /path/to/abpoa          # rbh modes only
-vg_anchors_root: /path/to/vg_anchors     # rbh modes only: a checkout of github.com/shlokanegi/vg_anchors
 
 # Bundled scripts, relative to the workflow folder (absolute paths also work).
 scripts:
-  find_rbh:          scripts/rbh/find_rbh_from_vgcall.py
-  filter_by_class:   scripts/rbh/filter_rbh_merged_by_class.py
-  verify_rbh:        scripts/rbh/verify_rbh_output.py
   filter_by_meta:    scripts/anchor_json/filter_anchors_json_by_meta.py
   filter_by_cov:     scripts/anchor_json/filter_anchors_json_by_coverage.py
   tsv_to_json:       scripts/vgcall_anchors_to_json_pin.py   # names pins that share a node <snarl>@s<slot>@n<node>@p<pin>
@@ -140,21 +131,6 @@ vntr_pruning:
   threads:    16
   min_span:   1000     # a VNTR cluster counts as long from this read or CHM13 span (bp); S<n> in a mode overrides it
 
-# RBH anchor detection (rbh modes only).
-rbh:
-  min_pair_reads: 2
-  min_reads: 6
-  min_gap: 10
-  min_allele_frac: 0.35
-  min_allele_reads: 3
-  max_other_frac: 0.10
-  min_anchor_reads: 2
-  sv_indel_min_bp: 30
-  max_interval_bp: 10000   # gaps between vg call sites longer than this are skipped (abPOA cost grows steeply)
-  binomial_pvalue_threshold: 0.05
-  threads: 16
-  mem_mb: 260000
-
 # Assembly scoring. Keep these identical across runs you compare.
 metrics:
   censat_flank: 30000   # cenSat +/- this many bp is not scored
@@ -170,4 +146,4 @@ metrics:
 # partitions: {short: <name>, medium: <name>, long: <name>} puts your cluster's names in place of those.
 compute_mode: cpu
 # partitions: {short: batch, medium: batch, long: batch}
-tmp_dir: /tmp   # node-local scratch when $TMPDIR is unset (staged reads, shasta2 runs, RBH, container pulls)
+tmp_dir: /tmp   # node-local scratch when $TMPDIR is unset (staged reads, shasta2 runs, container pulls)

@@ -14,7 +14,6 @@ A site is the anchor name up to its first "@s" (<site>@s<slot>@n<node>[@p<pin>])
     it has slot 0 only. On sites that do have a record these two rules agree on >98% of sites.
     A site with slot 1 only and no record is left out as unknown: on sites with a record, such
     sites are het only 8-60% of the time.
-RBH anchors (<left snarl>@rbh<k>@a<allele>) are read-based het sites and are always kept.
 """
 import argparse
 import collections
@@ -80,16 +79,13 @@ def main():
             name = next((p[5:] for p in label if p.startswith("name=")), "-")
             if name == "-":
                 kind = "no anchor name"
-            elif "@rbh" in name:
-                kind = "rbh"
             else:
                 kind = zygosity(name.split("@s", 1)[0], het, slots)
             n[kind] += 1
-            if kind in ("het", "rbh"):
+            if kind == "het":
                 out.write(line)
-    print(f"{a.out}: {sum(n.values()):,} BED rows; kept {n['het'] + n['rbh']:,} (het {n['het']:,}, "
-          f"rbh {n['rbh']:,}); dropped hom {n['hom']:,}, unknown {n['unknown']:,}, "
-          f"no anchor name {n['no anchor name']:,}", file=sys.stderr)
+    print(f"{a.out}: {sum(n.values()):,} BED rows; kept {n['het']:,} het; dropped hom {n['hom']:,}, "
+          f"unknown {n['unknown']:,}, no anchor name {n['no anchor name']:,}", file=sys.stderr)
 
 
 if __name__ == "__main__":

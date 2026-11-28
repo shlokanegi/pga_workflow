@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep a vg-call VCF's records whose site passes the anchor quality filter (filter_quality, norbh):
+"""Keep a vg-call VCF's records whose site passes the anchor quality filter (rule filter_quality):
 gqn >= --min-gqn and reliability >= --min-reliability, a missing value failing.
 
     filter_vcf_by_anchor_quality.py <in.vcf[.gz]> <anchors.anchor_meta.tsv> <out.vcf> [--min-gqn 0.3] [--min-reliability 8.0]
@@ -47,7 +47,7 @@ def main():
                 continue
             if line.startswith("#"):
                 out.write(f"##filter_vcf_by_anchor_quality=sites with anchor gqn >= {a.min_gqn} and reliability >= "
-                          f"{a.min_reliability} (as filter_quality, norbh), from {a.anchor_meta}\n")
+                          f"{a.min_reliability} (as rule filter_quality), from {a.anchor_meta}\n")
                 out.write(line)
                 continue
             f = line.rstrip("\n").split("\t")

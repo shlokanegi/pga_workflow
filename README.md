@@ -59,8 +59,6 @@ current PGA assemblies; [CHANGELOG.md](CHANGELOG.md) lists every tool version wi
   the shasta2 developers, not included here) for scoring.
 - Reference data: the HG002 Q100 v1.1 assembly and its cenSat annotation (scoring); the CHM13 v2.0 cenSat
   annotation and the GIAB v3.6 CHM13 genome stratifications (VNTR pruning).
-- Optional, for the read-based het (RBH) anchor modes: abPOA and a checkout of
-  [vg_anchors](https://github.com/shlokanegi/vg_anchors).
 
 Memory: the whole-genome vg call peaks at 158 GB (41 min on 64 threads); per chromosome, shasta2 stays under 30 GB
 and VNTR detection under 80 GB.
@@ -108,7 +106,6 @@ is described in [`config.template.yaml`](config.template.yaml).
 |---|---|
 | `anchor_sets` | Named sets of anchors: a vg build and its `vg call` options (`vg_commit`, `vg_args`, `wholegenome: true`), or an existing anchors TSV (`raw_tsv`, `chrom`) |
 | `vntr_prune_modes` | VNTR pruning modes; each makes a pruned copy `<set>_vntr<Mode>` of every set |
-| `rbh_modes` | `norbh` (vg call anchors only), or `rbh` / `rbhnobinom`, which add read-based het anchors (experimental) |
 | `quals` | Quality filters: `{gqn, rel}`, plus options such as `keep_fill` |
 | `macs` | Minimum reads per anchor, or named keep-list policies |
 | `shasta2_params` | shasta2 parameter sets, each a list of options; they override the conf |
@@ -118,7 +115,7 @@ is described in [`config.template.yaml`](config.template.yaml).
 The folder of each assembly spells out its settings, and every step is computed once and shared:
 
 ```
-results/<run_name>/<chrom>/<anchor set>/asm/<rbh mode>/<quality filter>/mac<N>/<shasta2 set>/ShastaRun/
+results/<run_name>/<chrom>/<anchor set>/asm/<quality filter>/mac<N>/<shasta2 set>/ShastaRun/
 ```
 
 ## Outputs
@@ -127,10 +124,10 @@ results/<run_name>/<chrom>/<anchor set>/asm/<rbh mode>/<quality filter>/mac<N>/<
 <vgcall_dir>/<set>/wholegenome/       anchors.tsv, calls.vcf, vg.info (build and exact command)
 <vgcall_dir>/<set>/chroms/            per-chromosome anchors, VCF and reads
 results/<run_name>/<chrom>/<set>/
-  anchors/raw/, anchors/<rbh>/<qual>/mac<N>/      the anchors at each filter stage (JSON + metadata)
+  anchors/raw/, anchors/<qual>/mac<N>/            the anchors at each filter stage (JSON + metadata)
   vntr/                                           VNTR clusters and drop lists
-  asm/<rbh>/<qual>/mac<N>/<shasta2 set>/ShastaRun/  Assembly-Final.fasta, Assembly-Pseudo.fasta, GFAs
-  aln/<rbh>/<qual>/mac<N>/<shasta2 set>/raw/      alignment to HG002 v1.1 (PAF, BAM, analyzePaf, lassen)
+  asm/<qual>/mac<N>/<shasta2 set>/ShastaRun/      Assembly-Final.fasta, Assembly-Pseudo.fasta, GFAs
+  aln/<qual>/mac<N>/<shasta2 set>/raw/            alignment to HG002 v1.1 (PAF, BAM, analyzePaf, lassen)
       metrics/metrics.tsv                         QV, uncovered bp, mismatches, ins/del bp, NG50, contigs
       metrics/{uncovered,mismatches,indels}.bed   where each counted error is
   aln/.../pseudo/                                 the same for Assembly-Pseudo (parameter sets with --create-pseudo-assembly)

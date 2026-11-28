@@ -18,6 +18,21 @@ file for file, plus that summary.
 |---|---|---|
 | shasta2 | [`0ff150a`](https://github.com/shlokanegi/shasta2/commit/0ff150a2b957c09b5052c14cddcc98afa5834f45), branch `pga-325b9ac`: [`325b9ac`](https://github.com/paoloshasta/shasta2/commit/325b9acdd3b0f3a504f8200767afe60a26c4b181) plus our changes | assembly |
 
+### Read-based het (RBH) anchors removed
+
+vg call now does what the RBH step did, so the step and everything that served it are gone:
+
+- `rbh_modes` and the keys `rbh`, `abpoa_bin` and `vg_anchors_root`; rules `prepare_anchors` and `verify_rbh`;
+  `scripts/rbh/`. The three helpers VNTR pruning took from it are now in `scripts/vntr/common.py`, unchanged.
+- The quality-filter options that worked only with RBH: `sparse_rescue`, `keep_missing_gqn`, `keep_hom` and
+  `desert_rescue`. None is part of PGA cov 10. A config that still sets one, or asks for an RBH mode, stops with
+  an error.
+- The `<rbh mode>` folder level of the results: `anchors/<qual>/`, `asm/<qual>/` and `aln/<qual>/` instead of
+  `anchors/norbh/<qual>/` and so on, funnel files `<qual>__mac<N>.tsv`, and no `rbh_mode` column in `metrics.tsv`
+  and `summary.tsv`. The workflow refuses a run made in the old layout; commit `b2a8ded` is the last that runs it.
+- The quality filter reads the converted (or VNTR-pruned) anchors directly. Its command is otherwise unchanged.
+- abPOA is no longer used.
+
 ## 2026-11-27: the vg call workflow on master
 
 The workflow that builds anchors with `vg call` replaces the vg-anchors workflow on `master`. The vg-anchors workflow

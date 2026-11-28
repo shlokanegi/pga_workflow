@@ -1,11 +1,11 @@
 """Shared helpers for the VNTR anchor-cluster analysis.
 
-The anchor JSON reader, name parser and coordinate-frame check are borrowed from the vg-call RBH
-adapter rather than re-implemented: they already handle the one-line 700 MB JSON array and refuse
-the `as_sequenced` frame, and a second copy would be a second place for those to drift.
+The anchor JSON reader, name parser and coordinate-frame check came from the read-based het (RBH) adapter, which
+the workflow no longer has (2026-11-28); they live here now, unchanged.
 """
 
 import gzip
+import json
 import os
 import re
 import sys
@@ -13,11 +13,69 @@ import time
 
 import numpy as np
 
-# the RBH helpers are bundled next to this folder (scripts/rbh)
-_RBH = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "rbh")
-sys.path.insert(0, _RBH)
-from vgcall_adapter import (_iter_json_array as iter_json_array,  # noqa: E402,F401
-                            check_coordinate_frame, parse_anchor_name)
+
+def iter_json_array(path, progress_every=100_000, log=print):
+    """Yield the records of an anchors `.jsonl`, which is ONE single-line JSON array.
+
+    The `.jsonl` suffix is a misnomer -- the file contains no newlines, so line iteration yields
+    one 724 MB string. `json.load` works but needs ~10x the file size in RAM. Reading the text once
+    and walking it with raw_decode keeps the peak to the text plus the live objects, and lets the
+    caller discard each record as it goes.
+    """
+    dec = json.JSONDecoder()
+    with open(path) as fh:
+        buf = fh.read()
+    i = buf.index("[") + 1
+    n = 0
+    end = len(buf)
+    while True:
+        while i < end and buf[i] in " ,\n\t\r":
+            i += 1
+        if i >= end or buf[i] == "]":
+            break
+        rec, i = dec.raw_decode(buf, i)
+        n += 1
+        if progress_every and n % progress_every == 0:
+            log(f"    ... {n:,} anchors parsed")
+        yield rec
+    del buf
+
+
+def parse_anchor_name(name):
+    """'>96335358>96335360@s0@n96335360' -> ('>96335358>96335360', 0, 96335360).
+
+    The snarl is itself a path string containing '>'/'<', while the '@s..@n..' suffix never does,
+    so splitting on '@' is unambiguous. A site inside one node (an off-panel edit, anchors version
+    8 on) has both pins in that node, and its anchors carry a fourth part, '@p<pin>', the pin's place
+    in the node, to keep the two names apart (scripts/vgcall_anchors_to_json_pin.py):
+    'op35495.77.SC@s0@n35495@p78' -> ('op35495.77.SC', 0, 35495).
+    """
+    parts = name.split("@")
+    if (len(parts) not in (3, 4) or not parts[1].startswith("s") or not parts[2].startswith("n")
+            or (len(parts) == 4 and not parts[3].startswith("p"))):
+        raise ValueError(f"unrecognised vg-call anchor name: {name!r}")
+    return parts[0], int(parts[1][1:]), int(parts[2][1:])
+
+
+def check_coordinate_frame(meta_json_path):
+    """Abort unless the input is in the `anchor_oriented` frame.
+
+    The VNTR stages read strand-1 offsets as already reflected (length - 1 - offset); in any other
+    frame every strand-1 read would be sliced from the wrong end. Cheap to check, so it is checked
+    rather than assumed.
+    """
+    with open(meta_json_path) as fh:
+        meta = json.load(fh)
+    frame = meta.get("coordinate_frame")
+    if frame != "anchor_oriented":
+        raise SystemExit(
+            f"ERROR: {meta_json_path} has coordinate_frame={frame!r}, expected 'anchor_oriented'.\n"
+            f"       The VNTR stages read strand-1 offsets as already reflected; in this frame they\n"
+            f"       would be reflected twice.\n"
+            f"       Re-run vgcall_anchors_to_json.py with --read-lengths to produce it."
+        )
+    return meta
+
 
 _T0 = time.time()
 

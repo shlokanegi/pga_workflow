@@ -10,9 +10,9 @@ because the recurring question in this project is not "which config scored best"
 config score worse because it threw away het anchors". Those two halves have to be readable side
 by side or that question needs a manual join every time.
 
-The funnel is per (rbh_mode, qual, mac) -- it is shared across shasta2 parameter sets, since
-shasta2 params cannot change which anchors were handed to it -- so its columns repeat across the
-rows that share those three axes. That is intentional, not a join bug.
+The funnel is per (qual, mac) -- it is shared across shasta2 parameter sets, since shasta2 params
+cannot change which anchors were handed to it -- so its columns repeat across the rows that share
+those two axes. That is intentional, not a join bug.
 """
 
 import argparse
@@ -43,22 +43,22 @@ def main():
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
 
-    # funnel key = (chrom, anchor_set, rbh, qual, mac), recovered from the path:
-    #   results/<run>/<chrom>/<aset>/funnel/<rbh>__<qual>__mac<mac>.tsv
+    # funnel key = (chrom, anchor_set, qual, mac), recovered from the path:
+    #   results/<run>/<chrom>/<aset>/funnel/<qual>__mac<mac>.tsv
     funnels = {}
     for p in a.funnels:
         aset_dir = os.path.dirname(os.path.dirname(p))
         aset = os.path.basename(aset_dir)
         chrom = os.path.basename(os.path.dirname(aset_dir))
-        rbh, qual, mactag = os.path.basename(p)[: -len(".tsv")].split("__")
+        qual, mactag = os.path.basename(p)[: -len(".tsv")].split("__")
         row = read_funnel(p)
         if row:
-            funnels[(chrom, aset, rbh, qual, mactag)] = row
+            funnels[(chrom, aset, qual, mactag)] = row
 
     metric_cols = ["QV", "uncovered_bp", "covered_bp", "mismatches", "ins_bp", "del_bp",
                    "total_errors", "aligned_phased_ng50", "n_kept_contigs", "n_contigs_all",
                    "longest_contig_bp", "n50", "truth_bp", "n_paf_rows"]
-    axis_cols = ["chrom", "anchor_set", "vg_commit", "rbh_mode", "qual", "mac", "shasta2", "polish"]
+    axis_cols = ["chrom", "anchor_set", "vg_commit", "qual", "mac", "shasta2", "polish"]
 
     out_rows, funnel_cols = [], []
     for p in sorted(a.metrics):
@@ -67,8 +67,7 @@ def main():
             sys.stderr.write(f"WARN: no BOTH row in {p}; skipping\n")
             continue
         rec = {c: m.get(c, "") for c in axis_cols + metric_cols}
-        f = funnels.get((m.get("chrom"), m.get("anchor_set"), m.get("rbh_mode"), m.get("qual"),
-                         f"mac{m.get('mac')}"))
+        f = funnels.get((m.get("chrom"), m.get("anchor_set"), m.get("qual"), f"mac{m.get('mac')}"))
         if f:
             for k, v in f.items():
                 if k in ("label",):
@@ -88,7 +87,7 @@ def main():
 
     print(f"wrote {a.out}: {len(out_rows)} configurations, {len(cols)} columns")
     if out_rows:
-        hdr = ["chrom", "anchor_set", "vg_commit", "rbh_mode", "qual", "mac", "shasta2", "polish",
+        hdr = ["chrom", "anchor_set", "vg_commit", "qual", "mac", "shasta2", "polish",
                "QV", "uncovered_bp", "mismatches", "aligned_phased_ng50"]
         widths = [max(len(h), max((len(str(r.get(h, ""))) for r in out_rows), default=0))
                   for h in hdr]

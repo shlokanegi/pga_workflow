@@ -10,7 +10,6 @@ workflow. The [README](../README.md) covers setup; [CHANGELOG.md](../CHANGELOG.m
 - [Reads per chromosome](#reads-per-chromosome)
 - [Anchors TSV to JSON](#anchors-tsv-to-json)
 - [VNTR pruning](#vntr-pruning)
-- [Read-based het anchors (optional)](#read-based-het-anchors-optional)
 - [Quality filter](#quality-filter)
 - [Coverage filter](#coverage-filter)
 - [shasta2](#shasta2)
@@ -153,18 +152,6 @@ PGA cov 10 uses `interiorH10A20S0`. Each mode makes a copy `<set>_vntr<Mode>` of
 set's converted anchors through symlinks (rule `link_raw_anchors`). Stages 1 to 3 run once per set and chromosome
 (about 3 minutes); the per-chromosome CHM13 walks they need come from the graph (rule `vntr_resources`).
 
-## Read-based het anchors (optional)
-
-`rbh_modes: [rbh]` adds anchors at heterozygous sites that the reads show between vg call's sites: the read segments
-between two adjacent sites are aligned with abPOA, het alleles found, and their linkage to neighbouring sites
-tested (binomial). The quality filter is then class-aware: vg call anchors by GQN and reliability, RBH anchors by
-their linkage test. `rbhnobinom` skips the test and keeps every RBH anchor. Neither is part of the current method.
-
-These modes load the het-finding code from a checkout of [vg_anchors](https://github.com/shlokanegi/vg_anchors)
-(`vg_anchors_root`), as of its development branch `feature/chunk-point-finding`, and need `abpoa_bin`.
-`snakemake results/<run>/<chrom>/<set>/anchors/rbh/verify.txt` writes a check of an RBH set (no two anchors at one
-read position, conservation, strand frame).
-
 ## Quality filter
 
 Each anchor carries its site's annotations from vg call. Two are thresholded:
@@ -267,12 +254,12 @@ because it dropped het anchors.
 The results path follows the steps, so each step is computed once and shared by everything after it:
 
 ```
-results/<run>/<chrom>/<set>/anchors/<rbh>/<qual>/mac<N>/        anchors after each stage
-results/<run>/<chrom>/<set>/asm/<rbh>/<qual>/mac<N>/<shasta2>/  one assembly
+results/<run>/<chrom>/<set>/anchors/<qual>/mac<N>/        anchors after each stage
+results/<run>/<chrom>/<set>/asm/<qual>/mac<N>/<shasta2>/  one assembly
 ```
 
-With 3 rbh modes, 2 quality filters and 3 coverage values, RBH runs 3 times, the quality filter 6 times and the
-coverage filter 18 times, instead of 18 times each. A shasta2 parameter set's folder name joins its options' short
+With 2 quality filters, 3 coverage values and 2 shasta2 parameter sets, the quality filter runs twice and the
+coverage filter 6 times, instead of 12 times each. A shasta2 parameter set's folder name joins its options' short
 labels and values in order (`name:` replaces it); the workflow refuses two sets that would share a folder.
 
 ## Resources
@@ -313,6 +300,5 @@ its run time and peak memory to `benchmarks/`.
 - **Centromeres are not scored**: cenSat ± 30 kb is masked.
 - **shasta2 325b9ac is not deterministic across runs**: on identical anchors, reruns can differ in contig names and
   order, and occasionally in sequence. Compare an assembly's evaluations only with evaluations of the same files.
-- **The RBH modes** depend on a development branch of vg_anchors.
 - **Cluster specifics**: SLURM and Snakemake 7 (`--cluster`); partition names default to `short`, `medium`, `long`
   and `gpu` (set `partitions:` for yours).

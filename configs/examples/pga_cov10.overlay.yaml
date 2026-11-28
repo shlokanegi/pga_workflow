@@ -49,7 +49,6 @@ reads_fasta: results/vgcall_pga_cov10/bmwg_v8d3cc33ef_minq10/chroms/{chrom}.read
 scripts:
   tsv_to_json: scripts/vgcall_anchors_to_json_pin.py
 
-rbh_modes: [norbh]
 vntr_prune_modes: [interiorH10A20S0]
 vntr_pruning:
   array_bed:  /path/to/genome-stratifications/v3.6/CHM13@all/LowComplexity/CHM13_AllTandemRepeats_ge10001bp_slop5.bed.gz
@@ -70,7 +69,3 @@ shasta2_params:
       - {flag: --min-anchor-graph-edge-coverage-fraction, short: ecf, value: 0.15}
       # To also align and score Assembly-Pseudo (the conf already writes it), add:
       # - {flag: --create-pseudo-assembly, short: pseudo}
-
-rbh:
-  threads: 16
-  mem_mb: 260000
