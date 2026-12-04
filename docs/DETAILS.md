@@ -298,4 +298,6 @@ its run time and peak memory to `benchmarks/`.
 ## Evaluation
 
 The workflow stops at the assemblies. Evaluating them is a separate, optional step, not part of this workflow; they
-can be evaluated with GQC.
+can be evaluated with GQC. We use our fork, branch [`pga-v1.1.2`](https://github.com/shlokanegi/GQC/tree/pga-v1.1.2) at commit [`5c28ce9`](https://github.com/shlokanegi/GQC/commit/5c28ce9): GQC
+v1.1.2 plus [our changes](https://github.com/shlokanegi/GQC/blob/pga-v1.1.2/PGA_CHANGES.md). Each run writes `<assembly>.extendedstats.tsv`, a table of the numbers we
+compare assemblies by, and draws plots only with `--plots`.

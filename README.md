@@ -114,7 +114,10 @@ logs/, benchmarks/                                each job's log, and its run ti
 
 ## Evaluation
 
-Evaluation is not part of this workflow, and is optional. The assemblies can be evaluated with GQC.
+Evaluation is not part of this workflow, and is optional. The assemblies can be evaluated with GQC; we use our
+fork, branch [`pga-v1.1.2`](https://github.com/shlokanegi/GQC/tree/pga-v1.1.2) at commit [`5c28ce9`](https://github.com/shlokanegi/GQC/commit/5c28ce9) (GQC v1.1.2 plus
+[our changes](https://github.com/shlokanegi/GQC/blob/pga-v1.1.2/PGA_CHANGES.md)), which writes a table of the numbers we compare assemblies by,
+`<assembly>.extendedstats.tsv`, at the end of every run.
 
 ## Documentation
 

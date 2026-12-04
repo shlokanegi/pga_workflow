@@ -3,6 +3,19 @@
 Newest entry first. Each entry says what changed and why. When a tool's version changes, the entry gives the new
 version with a link to its commit; the first entry lists every version in use.
 
+## 2026-12-03
+
+### GQC from our fork
+
+Evaluation stays outside the workflow. The GQC we evaluate the assemblies with is now our fork, branch
+[`pga-v1.1.2`](https://github.com/shlokanegi/GQC/tree/pga-v1.1.2): GQC v1.1.2 plus the changes our evaluations already used, one commit
+each, and two new ones: every run writes `<assembly>.extendedstats.tsv` (the table of the numbers we compare
+assemblies by), and plots are drawn only with `--plots`.
+
+| Tool | Version | Used for |
+|---|---|---|
+| GQC | [`5c28ce9`](https://github.com/shlokanegi/GQC/commit/5c28ce9), branch `pga-v1.1.2`: [v1.1.2](https://github.com/marbl/GQC/commit/ce20203) plus [our changes](https://github.com/shlokanegi/GQC/blob/pga-v1.1.2/PGA_CHANGES.md) | evaluation (outside the workflow) |
+
 ## 2026-11-28
 
 ### shasta2 from our fork
