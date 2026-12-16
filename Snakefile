@@ -1,1642 +1,662 @@
-# =====================================================================================
-# vg-call anchor-set testing workflow
+# PGA: pangenome-guided genome assembly with vg call.
 #
-#   [vg call at a vg_commit: one job per chromosome, or one whole-genome job split per chromosome
-#    -> anchors TSV, its pin offsets moved to junctions, + VCF]
-#   raw vg-call anchors -> JSON                          per chromosome in `chroms`
-#     -> [VNTR pruning]                                  per anchor_set (vntr_prune_modes add pruned copies)
-#       -> quality filter (gqn / rel)                    x qual
-#         -> coverage filter (mac)                       x mac   (minimum reads, or a keep-list policy: mac<tag>,
-#                                                                 see "coverage policies" below)
-#           -> shasta2 ExternalAnchors
-#             -> shasta2 assembly                        x shasta2_params
-#   plus, per (qual, mac), the anchor funnel: hom/het sites left after each filter
+#   pangenome graph ─► panel graph (the sample removed) ─► haplotype index ─┐
+#   reads ─► k-mer counts ───────────────────────────────────────────────────┴─► sampled graph
+#   sampled graph ─► the same without the reference ─► Giraffe indexes ─► Giraffe ─► sorted alignments
+#   sampled graph + alignments ─► vg call ─► VCF, and a graph holding the two called haplotypes ─► assembly
+#   TARGETS=benchmark (rules/benchmark.smk): each call's VCF against a truth set
 #
-# The workflow ends at the assemblies. Evaluating them (e.g. with GQC against a truth assembly) is a separate,
-# optional step, so a genome without a truth runs the same way.
-#
-# The path layout mirrors that nesting exactly, which is the point: every stage is shared by
-# everything downstream of it. One quality-filtered JSON serves all macs. Flattening the paths
-# into a single config tag would silently recompute each of those per leaf.
-#
-# Usage:
-#   snakemake --dry-run                       # ALWAYS check the job count first
-#   snakemake --keep-going -j 20 \
-#     --cluster 'sbatch -p {resources.slurm_partition} -c {threads} \
-#                --mem {resources.mem_mb} -t {resources.runtime} \
-#                -o logs/slurm/%x_%j.out -J vc_{rule}' \
-#     --latency-wait 60
-#
-# --keep-going matters: an over-aggressive filter can leave a configuration with too few anchors
-# to assemble, and that point failing should not take the rest of the sweep down with it.
-# =====================================================================================
-
-import glob
+# Settings: config.yaml (config.template.yaml describes every key). Launch: submit_workflow.sh.
+# What each step does, why, and what it costs: docs/DETAILS.md.
+import json
 import os
 import re
-import sys
-from itertools import product
+import shlex
+import subprocess
 
 configfile: "config.yaml"
 
-RUN = config.get("run_name")
-if not RUN:
-    raise WorkflowError("config.yaml must set `run_name` -- it namespaces results/ and logs/ so "
-                        "a second sweep cannot overwrite the first one's outputs.")
 
-RESULTS = f"results/{RUN}"
-LOGS = f"logs/{RUN}"
-BENCH = f"benchmarks/{RUN}"   # per-job runtime, max RSS, CPU time (Snakemake benchmark TSVs)
+# ---- settings -----------------------------------------------------------------------------------
 
-# Every rule's `resources:` names one of these two logical partitions, never a literal SLURM
-# partition name, so config.yaml's single `compute_mode` switch (cpu|gpu) moves the whole sweep
-# with one edit instead of a Snakefile-wide find/replace.
-_COMPUTE_MODES = {
-    "cpu": {"short": "short", "medium": "medium", "long": "long"},
-    "gpu": {"short": "gpu", "medium": "gpu", "long": "gpu"},
-    # every rule on `long`, for when medium's and gpu's queues are far deeper (2026-10-20: 435 and 3,009 jobs
-    # ahead of ours, against 50 on long)
-    "long": {"short": "long", "medium": "long", "long": "long"},
-    # every rule on `medium` (2026-11-05: long's estimated starts were 2 days out, medium's 3 h; medium allows 12 h)
-    "medium": {"short": "medium", "medium": "medium", "long": "medium"},
+def need(*keys):
+    """config[keys[0]][keys[1]]..., or an error naming the key that is not set."""
+    value = config
+    for key in keys:
+        value = value.get(key) if isinstance(value, dict) else None
+        if value is None or value == "" or value == []:
+            raise WorkflowError(f"config: {'.'.join(keys)} is not set (see config.template.yaml)")
+    return value
+
+
+def folder_name(value, where):
+    """A config value that becomes part of a file or folder name."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", str(value)):
+        raise WorkflowError(f"config: {where} = {value!r}: use letters, digits, '.', '_' and '-'")
+    return str(value)
+
+
+def label(setting, where):
+    """'-<label>' for a setting's optional label, which tells its folder from another made with the same vg."""
+    value = setting.get("label") or ""
+    return "-" + folder_name(value, where + ".label") if value else ""
+
+
+def given_file(path):
+    """A file the config gives, as the settings records keep it: where it is and how large. A file that is gone
+    has no size here; the steps that read it then stop on the missing input, and the others can still run."""
+    return {"path": os.path.abspath(path), "bytes": os.path.getsize(path) if os.path.isfile(path) else None}
+
+
+VG_VERSIONS = {}   # binary -> the version it reports
+
+
+def pinned_vg(entry, where):
+    """A config vg entry {commit, binary} as (commit, binary), after checking that the binary was built from that
+    commit. `vg version` starts "vg version v1.78.0-849-g8c884b1e3": a release tag, then for a build after it the
+    number of commits since and g<commit>. Folder names carry the commit, cut to 9 characters."""
+    commit, binary = str(entry.get("commit") or ""), entry.get("binary") or ""
+    if not commit or not binary:
+        raise WorkflowError(f"config: {where} needs commit and binary")
+    if binary not in VG_VERSIONS:
+        try:
+            out = subprocess.run([binary, "version"], capture_output=True, text=True, check=True).stdout
+            VG_VERSIONS[binary] = out.split()[2]
+        except (OSError, subprocess.CalledProcessError, IndexError) as error:
+            raise WorkflowError(f"config: {where}: cannot run '{binary} version': {error}")
+    version = VG_VERSIONS[binary]
+    built = version.rsplit("-g", 1)[1] if "-g" in version else version
+    same = commit == built or ("-g" in version and len(commit) >= 7
+                               and (built.startswith(commit) or commit.startswith(built)))
+    if not same:
+        raise WorkflowError(f"config: {where}: {binary} is vg {version}, not commit {commit}. "
+                            "Build that commit (scripts/build_vg.sh) or correct the entry.")
+    short = commit[:9] if re.fullmatch(r"[0-9a-f]{9,40}", commit) else commit
+    return folder_name(short, where + ".commit"), binary
+
+
+SAMPLE = folder_name(need("sample"), "sample")
+REF = folder_name(need("reference_sample"), "reference_sample")
+TMP = config.get("tmp_dir") or "/tmp"
+T = {**{t: t for t in ("samtools", "bgzip", "tabix", "bcftools", "kmc", "aardvark", "truvari", "mafft")},
+     **(config.get("tools") or {})}
+
+MAIN, VG_MAIN = pinned_vg(need("vg", "main"), "vg.main")
+SAMPLING, VG_SAMPLING = pinned_vg(config["vg"].get("sampling") or config["vg"]["main"], "vg.sampling")
+
+GRAPH = folder_name(need("graph", "name"), "graph.name")
+GRAPH_GBZ = need("graph", "gbz")
+REMOVE = [folder_name(s, "graph.remove_samples") for s in config["graph"].get("remove_samples") or []]
+K = int(need("sampling", "kmer_length"))
+HAPL_ARGS = config["sampling"].get("hapl_args") or ""
+SAMPLING_ARGS = need("sampling", "args")
+PRESET = folder_name(need("giraffe", "preset"), "giraffe.preset")
+GIRAFFE_ARGS = config["giraffe"].get("args") or ""
+
+# Reads: ONT or PacBio HiFi as one FASTQ or BAM; short reads as two FASTQs, R1 and R2.
+READS = folder_name(need("reads", "name"), "reads.name")
+READ_TYPE = need("reads", "type")
+READ_PATHS = need("reads", "path")
+READ_PATHS = [str(p) for p in READ_PATHS] if isinstance(READ_PATHS, list) else [str(READ_PATHS)]
+FROM_BAM = READ_PATHS[0].endswith(".bam")
+if READ_PATHS[0].endswith(".cram"):
+    raise WorkflowError("config: reads.path: give the reads as FASTQ or BAM (a CRAM needs its reference to be read)")
+if READ_TYPE not in ("ont", "hifi", "short"):
+    raise WorkflowError(f"config: reads.type is ont, hifi or short, not {READ_TYPE!r}")
+if READ_TYPE == "short" and (len(READ_PATHS) != 2 or FROM_BAM):
+    raise WorkflowError("config: reads.path: short reads are two FASTQs, [R1, R2]")
+if READ_TYPE != "short" and len(READ_PATHS) != 1:
+    raise WorkflowError(f"config: reads.path: {READ_TYPE} reads are one FASTQ or BAM")
+INDEX_KIND, AUTOINDEX = ("shortread", "sr-giraffe") if READ_TYPE == "short" else ("longread", "lr-giraffe")
+
+# Results. Each folder filled by a pinned vg carries its commit, so the results of two builds never mix.
+GDIR = f"results/graphs/{GRAPH}"
+PANEL = f"{GDIR}/{GRAPH}.gbz" if REMOVE else GRAPH_GBZ          # nothing to remove: the graph as given
+HAPL = f"{GDIR}/{GRAPH}.vg{SAMPLING}.hapl"
+RDIR = f"results/reads/{READS}"
+FASTQS = [f"{RDIR}/{READS}.fastq.gz"] if FROM_BAM else READ_PATHS
+KFF = f"{RDIR}/{READS}.k{K}.kff"
+SDIR = f"{RDIR}/{GRAPH}/sampled.vg{SAMPLING}" + label(config["sampling"], "sampling")
+MDIR = f"{SDIR}/giraffe-{PRESET}.vg{MAIN}" + label(config["giraffe"], "giraffe")
+GAF = f"{MDIR}/reads.gaf.gz"
+CDIR = MDIR + "/{call}"
+
+# The first line of each step's log: where and when it ran.
+HOST = ('echo "node $(hostname -s), $(grep -m1 "model name" /proc/cpuinfo | cut -d: -f2 | xargs),'
+        ' SLURM job ${SLURM_JOB_ID:-none}, started $(date "+%F %T")"')
+
+
+# ---- cluster resources --------------------------------------------------------------------------
+# Threads, memory (GB) and time limit (hours) of each rule: what the step took on HG002 (40x ONT reads, the
+# unclipped HPRC graph of 464 haplotypes; docs/DETAILS.md) and about 30% more. config `resources` replaces any;
+# a call's own `resources` replaces those of its vg call.
+
+RESOURCES = {
+    "panel_graph":       (8, 280, 2),
+    "graph_rindex":      (16, 140, 2),
+    "graph_distance":    (4, 230, 3),
+    "haplotype_index":   (16, 620, 36),
+    "reads_fastq":       (8, 8, 6),
+    "count_kmers":       (32, 150, 2),
+    "sample_haplotypes": (16, 200, 3),
+    "remove_reference":  (4, 70, 1),
+    "giraffe_index":     (32, 300, 4),
+    "giraffe":           (64, 100, 6),
+    "sort_gaf":          (32, 210, 3),
+    "vg_call":           (64, 260, 10),
+    "assembly":          (8, 250, 2),
+    "benchmark_reference": (1, 8, 1),
+    "split_calls":       (4, 4, 1),
+    "aardvark":          (16, 16, 1),
+    "truvari":           (16, 32, 2),
 }
-_compute_mode = config.get("compute_mode", "cpu")
-if _compute_mode not in _COMPUTE_MODES:
-    raise WorkflowError(f"compute_mode {_compute_mode!r} must be one of {sorted(_COMPUTE_MODES)}")
-PART = dict(_COMPUTE_MODES[_compute_mode])
-# partitions: {short: <name>, medium: <name>, long: <name>} puts your cluster's partition names in place of the
-# ones above (applied after compute_mode; optional).
-_bad_parts = sorted(set(config.get("partitions") or {}) - set(PART))
-if _bad_parts:
-    raise WorkflowError(f"partitions: unknown keys {_bad_parts}; use short, medium and long")
-PART.update({k: str(v) for k, v in (config.get("partitions") or {}).items()})
-
-def _wf_path(p):
-    """A config path: absolute, or relative to the workflow folder (the bundled scripts)."""
-    return p if not p or os.path.isabs(p) else os.path.join(workflow.basedir, p)
 
 
-# Node-local scratch for jobs that stage files (vg call's reads, shasta2's run, the container pull):
-# $TMPDIR when the scheduler sets it, else config.yaml's tmp_dir.
-TMP_FALLBACK = str(config.get("tmp_dir") or "/tmp")
+def slurm(rule_name, own=None):
+    """A rule's threads, and its memory, time limit and partition as Snakemake resources."""
+    threads, gb, hours = RESOURCES[rule_name]
+    for given in ((config.get("resources") or {}).get(rule_name) or {}, own or {}):
+        threads, gb, hours = given.get("threads", threads), given.get("mem_gb", gb), given.get("hours", hours)
+    partition = need("partitions", "short" if hours <= 1 else "medium" if hours <= 12 else "long")
+    return threads, dict(mem_mb=int(gb * 1000), runtime=int(hours * 60), slurm_partition=partition)
 
 
-ANCHOR_SETS = config["anchor_sets"]
-S = {k: _wf_path(v) for k, v in config["scripts"].items()}
-V = dict(config.get("vntr_pruning", {}))
-V["scripts"] = _wf_path(V.get("scripts", ""))
-# folders the shasta2 container must see (reads, outputs); config.yaml: singularity_binds
-SING_BINDS = " ".join(f"-B {b}" for b in config.get("singularity_binds", []))
-VC = config.get("vg_call", {})
-CHROMS = [str(c) for c in config["chroms"]]
-
-# A vg_commit set's whole-genome call lives outside results/<run>/: it takes hours, and every run
-# naming the same set reuses it.
-#
-# vgcall_dir: the graph-derived files (node lengths, chromosome node ranges, VNTR walks) live in
-# <vgcall_dir>/db/, so a run on another graph (vg_call.graph) needs its own directory; otherwise it
-# would reuse the files made from this one. Logs and benchmarks follow it.
-VGCALL = config.get("vgcall_dir", "results/vgcall")
-_VG_SUB = os.path.relpath(VGCALL, "results")
-VGLOGS = f"logs/{_VG_SUB}"
-VGBENCH = f"benchmarks/{_VG_SUB}"
-
-if "{chrom}" not in config["reads_fasta"] and len(CHROMS) > 1:
-    raise WorkflowError("reads_fasta must contain {chrom} when `chroms` lists more than one chromosome")
-# reads_fasta_by_chrom: {chrom: FASTA} overrides reads_fasta for the chromosomes it names, e.g. one chromosome
-# on its reads by alignment (rule reads_from_gaf) while the others keep the reads their anchors name.
-READS_BY_CHROM = {str(c): str(p) for c, p in (config.get("reads_fasta_by_chrom") or {}).items()}
+THREADS = {r: slurm(r)[0] for r in RESOURCES}
+SLURM = {r: slurm(r)[1] for r in RESOURCES}
 
 
-def reads_fasta(chrom):
-    if chrom in READS_BY_CHROM:
-        return READS_BY_CHROM[chrom]
-    return config["reads_fasta"].replace("{chrom}", chrom)
+# ---- vg calls -----------------------------------------------------------------------------------
 
+COMPRESSED = ("--graph-out", "--gaf-out")   # vg call outputs it writes compressed itself
 
-def stage7_extra(vmode):
-    """Stage 7's extra options for a VNTR mode: H<n> -> --selfmatch-het-per-kb n, A<s> -> the array rule,
-    S<n> -> --vntr-min-span n (a VNTR cluster is pruned from n bp instead of vntr_pruning.min_span; the H rule
-    keeps min_span), a trailing X<d> -> --scatter-min-delta d (the anchors inside windows where reads agree on a
-    length change of >= d bp but each read puts it in a different edge; XG<d>: the same, measured against the CHM13
-    path distance instead of the edge median; XS<d>: the strict form -- >= 5 reads, window <= 15 kb). A final D<d> is
-    not a stage-7 option: it
-    adds rule vntr_readdrop (single read pins, not anchors)."""
-    h = re.match(r"interiorH(\d+)", vmode)
-    a = re.search(r"A(\d+)(?:S\d+)?(?:X[GS]?\d+)?(?:D\d+)?$", vmode)
-    sp = re.search(r"(?<!X)S(\d+)(?:X[GS]?\d+)?(?:D\d+)?$", vmode)
-    x = re.search(r"X([GS]?)(\d+)(?:D\d+)?$", vmode)
-    opts = [f"--selfmatch-het-per-kb {h.group(1)}"] if h else []
-    if a:
-        opts.append(f"--array-min-stutter {a.group(1)} --array-bed {V['array_bed']} --censat-bed {V['censat_bed']}")
-    if sp:
-        opts.append(f"--vntr-min-span {sp.group(1)}")
-    if x:
-        opts.append(f"--scatter-min-delta {x.group(2)}" + (" --scatter-ref graph" if x.group(1) == "G" else "")
-                    + (" --scatter-min-reads 5 --scatter-max-span 15000" if x.group(1) == "S" else "")
-                    + ("" if a else f" --censat-bed {V['censat_bed']}"))
-    return " ".join(opts)
-
-
-def vntr_mode(aset):
-    """The set's `vntr_prune:` mode (interior | interiorH<n> | interiorH<n>A<s>, each optionally ending S<n> | P<n>),
-    or None when unset / `off`."""
-    m = str(ANCHOR_SETS[aset].get("vntr_prune") or "off")
-    if m == "off":
-        return None
-    if not re.fullmatch(r"interior(H\d+)?(A\d+)?(S\d+)?(X[GS]?\d+)?(D\d+)?|P\d+", m):
-        raise WorkflowError(f"anchor set {aset}: vntr_prune must be interior, interiorH<n> (e.g. interiorH10), "
-                            f"interiorH<n>A<s> (e.g. interiorH10A20), any of those + S<n> (e.g. interiorH10A20S0) and/or X<d> "
-                            f"(e.g. interiorH10A20S0X50), any of those + D<d> (e.g. interiorH10A20S0X50D100), "
-                            f"P<n> (e.g. P25) or off, not {m!r}")
-    return m
-
-
-for _a, _s in config["anchor_sets"].items():
-    if bool(_s.get("raw_tsv")) == bool(_s.get("vg_commit")):
-        raise WorkflowError(f"anchor set {_a}: give exactly one of `raw_tsv:` (an existing anchors TSV) "
-                            f"or `vg_commit:` (anchors from vg call at that commit)")
-    if _s.get("raw_tsv") and not _s.get("chrom"):
-        raise WorkflowError(f"anchor set {_a}: a raw_tsv set needs `chrom:`, the chromosome its anchors cover")
-    if _s.get("vg_commit") and not VC:
-        raise WorkflowError(f"anchor set {_a} sets vg_commit but config.yaml has no `vg_call:` block")
-    if _s.get("vg_commit") and _s.get("drop_anchors"):
-        raise WorkflowError(f"anchor set {_a}: drop_anchors is a list for one chromosome's raw_tsv; "
-                            f"a vg_commit set covers every chromosome in `chroms`")
-    if _s.get("drop_anchors") and (_s.get("vntr_prune") or "off") != "off":
-        raise WorkflowError(f"anchor set {_a}: give either `drop_anchors:` or `vntr_prune:`, not both")
-    if (_s.get("vntr_prune") or "off") != "off" and not V:
-        raise WorkflowError(f"anchor set {_a} sets vntr_prune but config.yaml has no `vntr_pruning:` block")
-    if _s.get("wholegenome") and not _s.get("vg_commit"):
-        raise WorkflowError(f"anchor set {_a}: `wholegenome: true` needs `vg_commit:` (it runs vg call)")
-    if "fix_pin_offsets" in _s and (_s.get("raw_tsv") or not isinstance(_s["fix_pin_offsets"], bool)):
-        raise WorkflowError(f"anchor set {_a}: fix_pin_offsets is true or false, for a vg_commit set (the vg call "
-                            f"step applies it); a raw_tsv is used as it is, so give it with its pins fixed")
-
-VG_SETS = {_a: _s for _a, _s in config["anchor_sets"].items() if _s.get("vg_commit")}
-# `wholegenome: true` sets get their per-chromosome anchors and VCF by splitting one whole-genome vg call
-# (rule split_wholegenome) rather than from one vg call per chromosome (rule vg_call).
-WG_SETS = [_a for _a, _s in VG_SETS.items() if _s.get("wholegenome")]
-PERCHROM_SETS = [_a for _a in VG_SETS if _a not in WG_SETS]
-
-
-def any_of(names):
-    """A wildcard pattern matching exactly these names (nothing, if there are none)."""
-    return "|".join(re.escape(n) for n in names) if names else "$^"
-
-# Where vg call reads the alignments from. gafbase: the GAF-base and GBZ-base databases (gbz_db, gaf_db),
-# one `gbz-base query` per read window. tabix: the sorted, bgzipped GAF (reads_gaf_sorted) through its tabix
-# index (reads_gaf_index), read in vg's own threads; the faster of the two for a whole-genome call.
-READ_SOURCE = VC.get("read_source", "gafbase")
-if READ_SOURCE not in ("gafbase", "tabix"):
-    raise WorkflowError(f"vg_call.read_source must be gafbase or tabix, not {READ_SOURCE!r}")
-if READ_SOURCE == "tabix" and not VC.get("reads_gaf_index"):
-    raise WorkflowError("vg_call.read_source: tabix needs vg_call.reads_gaf_index (the .tbi of reads_gaf_sorted)")
-
-
-def vg_build(commit, what):
-    """The vg_<sha9> binary scripts/build_vg.sh installed for `commit`."""
-    commit = str(commit)
-    found = [f for f in glob.glob(os.path.join(VC["builds"], f"vg_{commit}*"))
-             if not f.endswith((".info", ".partial"))]
-    if len(found) != 1:
-        raise WorkflowError(f"{what}: {len(found)} vg builds in {VC['builds']} match commit "
-                            f"{commit} (need exactly 1). Build it with: scripts/build_vg.sh {commit}")
-    return found[0]
-
-
-def vg_bin(vgset):
-    return vg_build(VG_SETS[vgset]["vg_commit"], f"anchor set {vgset}")
-
-
-def graph_vg():
-    """The vg build that reads the graph (node ranges, VNTR walks, node lengths). Any build gives the
-    same files; vg_call.graph_vg_commit pins which, so adding or reordering anchor sets does not
-    change this input and rerun everything downstream of it."""
-    if VC.get("graph_vg_commit"):
-        return vg_build(VC["graph_vg_commit"], "vg_call.graph_vg_commit")
-    if not VG_SETS:
-        raise WorkflowError("reading the graph needs a vg build: add an anchor set with `vg_commit:`")
-    return vg_bin(next(iter(VG_SETS)))
-
-# ---- VNTR pruning switch: vntr_prune_modes -------------------------------------------------
-# A sweep axis over the anchor sets. [off] (the default) leaves every set as
-# configured. Each other mode adds a pruned copy `<set>_vntr<Mode>` of every set that does not
-# already prune itself (interior -> _vntrInterior, interiorH10 -> _vntrInteriorH10, P25 -> _vntrP25);
-# leaving `off` out drops the
-# unpruned originals from the run. A copy reuses its source set's converted raw anchors through
-# symlinks (rule link_raw_anchors), so the TSV -> JSON conversion runs once per raw TSV. An explicit
-# anchor_sets entry with the same name as a copy wins.
-# YAML reads a bare `off` as False, so accept that (and false/none) as off
-VNTR_MODES = ["off" if (m is False or m is None or str(m).lower() in ("off", "false", "none")) else str(m)
-              for m in (config.get("vntr_prune_modes") or ["off"])]
-for _m in VNTR_MODES:
-    if not re.fullmatch(r"off|interior(H\d+)?(A\d+)?(S\d+)?(X[GS]?\d+)?(D\d+)?|P\d+", _m):
-        raise WorkflowError(f"vntr_prune_modes entry {_m!r} must be off, interior, interiorH<n>, interiorH<n>A<s> "
-                            f"(any of these + S<n> and/or X<d>, e.g. interiorH10A20S0X50) or P<n> (e.g. P25)")
-if any(_m != "off" for _m in VNTR_MODES) and not V:
-    raise WorkflowError("vntr_prune_modes asks for pruning but config.yaml has no `vntr_pruning:` block")
-
-DERIVED_FROM = {}      # pruned copy -> the configured set whose raw anchors it reuses
-_expanded = {}
-for _a, _s in config["anchor_sets"].items():
-    _self_pruned = bool(_s.get("drop_anchors")) or (_s.get("vntr_prune") or "off") != "off"
-    if _self_pruned or "off" in VNTR_MODES:
-        _expanded[_a] = _s
-    if _self_pruned:
-        continue
-    for _m in VNTR_MODES:
-        _k = _a + "_vntr" + _m[:1].upper() + _m[1:]
-        if _m == "off" or _k in config["anchor_sets"]:
-            continue
-        _expanded[_k] = {**_s, "vntr_prune": _m}
-        DERIVED_FROM[_k] = _a
-ANCHOR_SETS = _expanded
-
-
-def source_spec(aset):
-    """The configured anchor_sets entry behind a set (a vntr copy's is its source set's)."""
-    return config["anchor_sets"][DERIVED_FROM.get(aset, aset)]
-
-
-def set_chroms(aset):
-    """Chromosomes this set runs on: `chroms`, cut to its own `chrom:` for a raw_tsv set."""
-    spec = source_spec(aset)
-    return [c for c in CHROMS if c == str(spec["chrom"])] if spec.get("raw_tsv") else CHROMS
-
-
-def raw_tsv(aset, chrom):
-    spec = source_spec(aset)
-    if spec.get("raw_tsv"):
-        return spec["raw_tsv"]
-    return f"{VGCALL}/{DERIVED_FROM.get(aset, aset)}/chroms/{chrom}.anchors.tsv"
-
-
-def aset_vcf(aset, chrom):
-    """vg-call VCF of an anchor set on one chromosome. A vg_commit set's is cut from its whole-genome VCF;
-    a raw_tsv set's is its `vcf:` if given, else the single *.vcf next to its raw_tsv. Needed only by the
-    quals with sv_rescue, so a missing VCF is an error only when one of those runs."""
-    spec = source_spec(aset)
-    if spec.get("vg_commit"):
-        return f"{VGCALL}/{DERIVED_FROM.get(aset, aset)}/chroms/{chrom}.vcf"
-    if spec.get("vcf"):
-        return spec["vcf"]
-    d = os.path.dirname(spec["raw_tsv"])
-    found = sorted(f for f in os.listdir(d) if f.endswith(".vcf")) if os.path.isdir(d) else []
-    return os.path.join(d, found[0]) if len(found) == 1 else None
-
-
-DERIVED_RE = "|".join(re.escape(_k) for _k in sorted(DERIVED_FROM, key=len, reverse=True)) or "$^"
-
-# ---- removed 2026-11-28: read-based het (RBH) anchors -----------------------------------------
-# vg call now does what the RBH step did, so the step, its options and its code are gone, and with them the
-# <rbh mode> folder level of the results paths. A config that still asks for RBH stops here instead of running
-# without it.
-if any(str(_m) != "norbh" for _m in (config.get("rbh_modes") or [])):
-    raise WorkflowError(f"rbh_modes {config['rbh_modes']} asks for read-based het (RBH) anchors, which this workflow "
-                        f"no longer makes (removed 2026-11-28; vg call makes them itself). Delete rbh_modes.")
-for _q in config["quals"]:
-    _gone = [_k for _k in ("sparse_rescue", "keep_missing_gqn", "keep_hom", "desert_rescue") if _q.get(_k)]
-    if _gone:
-        raise WorkflowError(f"quals entry {_q}: {', '.join(_gone)} worked only with the RBH modes, removed 2026-11-28")
-# A run made before then has that folder (norbh, rbh or rbhnobinom) under anchors/ and asm/. This version would not
-# see its results and would redo them beside them, so it refuses the run: start a new run_name. Commit b2a8ded of
-# this workflow is the last that runs the old layout.
-_old_layout = sorted(_p for _s in ("anchors", "asm") for _m in ("norbh", "rbh", "rbhnobinom")
-                     for _p in glob.glob(f"{RESULTS}/*/*/{_s}/{_m}"))
-if _old_layout:
-    raise WorkflowError(f"{RESULTS} has results in the layout from before 2026-11-28 (e.g. {_old_layout[0]}), whose "
-                        f"<rbh mode> folder this version no longer has. Use a new run_name; commit b2a8ded runs "
-                        f"the old layout.")
-
-
-
-# ---- tags ---------------------------------------------------------------------------
-def qual_tag(q):
-    """{gqn: 0.3, rel: 8.0} -> 'gqn0.3_rel8.0'. `none` is rendered NONE because 'gqnnone'
-    runs together into an unreadable word (same convention as the grid-search plots)."""
-    g = "NONE" if str(q["gqn"]).lower() == "none" else str(q["gqn"])
-    r = "NONE" if str(q["rel"]).lower() == "none" else str(q["rel"])
-    tag = f"gqn{g}_rel{r}"
-    if str(q.get("combine", "and")).lower() == "or":   # keep an anchor when gqn OR rel passes
-        tag += "_or"
-    svr = q.get("sv_rescue")
-    if svr:   # {min_len: 50, min_reads: 3} -> _svr50r3: put back het SV sites' anchors after the filters
-        tag += f"_svr{int(svr.get('min_len', 50))}r{int(svr.get('min_reads', 3))}"
-    lsr = q.get("long_step_rescue")
-    if lsr:   # true | {min_step: 5000}: put back dropped homozygous anchors inside steps > min_step after the filters
-        tag += "_lsr" + str(int((lsr if isinstance(lsr, dict) else {}).get("min_step", 5000)) // 1000) + "k"
-    if q.get("keep_fill"):   # true: keep vg-call v10 fill anchors (snarl fill<node>.<pin>, no gqn/rel) past the gqn/rel filter
-        tag += "_fill"
-    cmc = q.get("cen_min_cov")
-    if cmc:   # {min: 5, nodes: <node list>} -> _cen5: the coverage filter keeps anchors on the listed nodes with >= min reads
-        tag += "_cen" + str(int(cmc["min"]))
-    return tag
-
-
-QUAL_BY_TAG = {qual_tag(q): q for q in config["quals"]}
-
-# ---- coverage policies (2026-11-20, cov_select; backup Snakefile.bak_20261120_pre_covsel) ---------------------
-# A coverage policy is a named keep-list. Wherever a mac number can stand (the {mac} wildcard, a `macs:` entry, a
-# target path), a policy tag can too: .../<qual>/mac<tag>/ is the coverage stage that keeps EXACTLY the anchors named
-# in the policy's list for that chromosome (one anchor_name per line; scripts/filter_anchors_json_by_keep_list.py)
-# and applies no minimum. An integer mac is the absolute minimum it always was; with no policy declared nothing
-# changes. Policies sit side by side under one quality stage, so a new one runs only filter_coverage ->
-# convert_to_shasta2 -> shasta2_assembly. Declared in config, both keys optional:
-#   cov_policies: {<tag>: {keep_list: "<path with {chrom}>"}}
-#   cov_policy_dir: <dir>   every subfolder <dir>/<tag>/ is a policy with keep_list <dir>/<tag>/{chrom}.txt
-#                           (cov_policies wins on a name clash; a subfolder whose name is not a tag is ignored)
-# <keep_list>.gz is read when <keep_list> itself does not exist. A tag starts with a letter, so it never reads as a
-# number, and is [A-Za-z0-9._-] without "__" (it is a path segment and a field of the "__"-joined labels).
-_COV_TAG = re.compile(r"[A-Za-z][A-Za-z0-9._-]*")
-COV_POLICIES = {}
-if config.get("cov_policy_dir"):
-    _d = str(config["cov_policy_dir"])
-    if not os.path.isdir(_d):
-        raise WorkflowError(f"cov_policy_dir {_d!r} is not a directory")
-    COV_POLICIES = {_t: {"keep_list": os.path.join(_d, _t, "{chrom}.txt")} for _t in sorted(os.listdir(_d))
-                    if _COV_TAG.fullmatch(_t) and "__" not in _t and os.path.isdir(os.path.join(_d, _t))}
-for _t, _p in (config.get("cov_policies") or {}).items():
-    if not _COV_TAG.fullmatch(str(_t)) or "__" in str(_t):
-        raise WorkflowError(f"cov_policies tag {_t!r} must start with a letter and be [A-Za-z0-9._-] without '__'")
-    if not isinstance(_p, dict) or not _p.get("keep_list"):
-        raise WorkflowError(f"cov_policies entry {_t!r} needs `keep_list:` (a file of anchor names; {{chrom}} filled in)")
-    if "{chrom}" not in str(_p["keep_list"]) and len(CHROMS) > 1:
-        raise WorkflowError(f"cov_policies entry {_t!r}: keep_list must contain {{chrom}} when `chroms` lists more than one")
-    COV_POLICIES[str(_t)] = {"keep_list": str(_p["keep_list"])}
-for _m in (config.get("macs") or []):
-    if not re.fullmatch(r"\d+", str(_m)) and str(_m) not in COV_POLICIES:
-        raise WorkflowError(f"macs entry {_m!r} is neither a number nor a declared coverage policy "
-                            f"(cov_policies / cov_policy_dir: {sorted(COV_POLICIES) or 'none'})")
-
-# A shasta2 parameter set is an arbitrary list of {flag, short, value}. Both the command-line
-# arguments and the directory tag are derived from that one list, so adding a shasta2 option is a
-# config edit and nothing else -- no wildcard, rule or tag code has to learn about it.
-_TAG_SAFE = re.compile(r"^[A-Za-z0-9._+-]+$")
-
-
-def _flag_value(f):
-    """Missing value, or `true`, means a valueless switch."""
-    return f.get("value", True)
-
-
-def _tag_value(f):
-    """What a flag's value looks like inside the tag (the directory name).
-
-    An explicit `tag:` wins. A value that is a file path is shortened to the file's name without
-    folder or extension, since a '/' cannot be part of a path segment; the full path is still what
-    shasta2 receives (shasta_args uses the raw value).
-    """
-    if "tag" in f:
-        return str(f["tag"])
-    v = _flag_value(f)
-    if isinstance(v, str) and "/" in v:
-        return os.path.splitext(os.path.basename(v.rstrip("/")))[0]
-    return v
-
-
-def _validate_flags(pset):
-    """Both `flag` and `short` are required on every entry.
-
-    Checked here rather than only where each is used: the tag is built before the arguments are,
-    so a missing key would otherwise surface as a bare KeyError during DAG construction instead
-    of saying which config entry is wrong.
-    """
-    flags = pset.get("flags", [])
-    if not flags and not pset.get("name"):
-        raise WorkflowError(f"shasta2_params entry has no `flags` and no `name`: {pset!r}")
-    for f in flags:
-        missing = [k for k in ("flag", "short") if k not in f]
-        if missing:
-            raise WorkflowError(
-                f"shasta2_params flag entry is missing {missing}: {f!r}\n"
-                f"  each entry needs the real shasta2 option (`flag`), a tag label (`short`), "
-                f"and optionally a `value` (omit for a valueless switch).")
-
-
-def shasta_tag(pset):
-    """'sb100_ec0_ecfrac0.25' from the set's own flags, unless it carries an explicit `name`.
-
-    Built in the order written in config -- the user controls the reading order, and two sets
-    that differ only in flag ORDER would tag differently, which the duplicate check below turns
-    into an error rather than two directories assembling the same thing.
-    """
-    _validate_flags(pset)
-    if pset.get("name"):
-        tag = str(pset["name"])
-    else:
-        parts = []
-        for f in pset.get("flags", []):
-            v = _tag_value(f)
-            parts.append(str(f["short"]) if v is True else f"{f['short']}{v}")
-        tag = "_".join(parts)
-    if not tag:
-        raise WorkflowError(f"shasta2_params entry produced an empty tag: {pset!r}")
-    if not _TAG_SAFE.match(tag):
-        raise WorkflowError(
-            f"shasta2 tag {tag!r} is not filename-safe -- it becomes a path segment. "
-            f"Keep `short` labels and values to [A-Za-z0-9._+-], or set an explicit `name`.")
-    return tag
-
-
-def shasta_args(pset):
-    """The actual shasta2 command line for a set, flags verbatim as configured."""
-    _validate_flags(pset)
-    out = []
-    for f in pset.get("flags", []):
-        v = _flag_value(f)
-        out.append(str(f["flag"]) if v is True else f"{f['flag']} {v}")
-    return " ".join(out)
-
-
-# A set may carry its own binary, `bin: <path>` (2026-11-20, cov_select: shasta2 source variants compared inside one
-# run tree); without it the set runs config["shasta2_bin"]. The binary is not part of the tag, so such a set needs an
-# explicit `name:` that says which binary it is.
-def shasta_bin(pset):
-    return pset.get("bin", config["shasta2_bin"])
-
-
-SHASTA_BY_NAME = {}
-for _pset in config["shasta2_params"]:
-    if _pset.get("bin") and not _pset.get("name"):
-        raise WorkflowError(f"shasta2_params entry with its own `bin` needs an explicit `name`: {_pset!r}")
-    _tag = shasta_tag(_pset)
-    if _tag in SHASTA_BY_NAME:
-        raise WorkflowError(
-            f"two shasta2_params sets both tag as {_tag!r}; they would share one output "
-            f"directory. Give one an explicit `name:`.")
-    SHASTA_BY_NAME[_tag] = _pset
+CALLS = {}   # folder name -> the call's settings
+for i, c in enumerate(need("calls")):
+    where = f"calls[{i}]"
+    commit, binary = pinned_vg(c.get("vg") or {}, where + ".vg")
+    call = f"call.vg{commit}" + label(c, where)
+    if call in CALLS:
+        raise WorkflowError(f"config: {where}: a second call with vg {commit}; give one of them a label")
+    args = c.get("args") or ""
+    outputs = {}
+    for option, name in (c.get("outputs") or {}).items():
+        if not re.fullmatch(r"--[a-z][a-z-]*", str(option)):
+            raise WorkflowError(f"config: {where}.outputs: {option!r} is not a vg call option")
+        outputs[str(option)] = folder_name(name, f"{where}.outputs.{option}")
+    if not outputs.get("--graph-out", ".gz").endswith(".gz") and "--graph-out-uncompressed" not in args:
+        raise WorkflowError(f"config: {where}.outputs: vg call writes --graph-out compressed; name it graph.gfa.gz")
+    hifiasm = os.path.abspath(c["hifiasm"]) if c.get("hifiasm") else ""
+    if hifiasm and not os.access(hifiasm, os.X_OK):
+        raise WorkflowError(f"config: {where}.hifiasm = {hifiasm}: not an executable file")
+    if "--assemble-alleles" in args and not hifiasm:
+        raise WorkflowError(f"config: {where}: --assemble-alleles runs hifiasm; set {where}.hifiasm")
+    threads, resources = slurm("vg_call", c.get("resources"))
+    CALLS[call] = dict(binary=binary, args=args, outputs=outputs, hifiasm=hifiasm,
+                       paths=[str(p) for p in c.get("paths") or []], threads=threads, resources=resources)
 
 wildcard_constraints:
-    # Every wildcard is one path segment. Without this Snakemake's default `.+` swallows the
-    # '/' separators and the deep paths below become ambiguous.
-    chrom=r"[^/]+",
-    vgset=r"[^/]+",
-    aset=r"[^/]+",
-    qual=r"[^/]+",
-    # a number (minimum reads per anchor) or a declared coverage-policy tag (COV_POLICIES); r"\d+" when none is declared
-    mac=r"\d+" + "".join("|" + re.escape(_t) for _t in sorted(COV_POLICIES, key=len, reverse=True)),
-    shasta=r"[^/]+",
+    call = "|".join(map(re.escape, CALLS))
 
 
-def set_chrom_pairs():
-    """(chrom, aset) for every anchor set on every chromosome it runs on."""
-    for aset in ANCHOR_SETS:
-        for chrom in set_chroms(aset):
-            yield chrom, aset
+# ---- settings records ---------------------------------------------------------------------------
+# The launcher reruns a step only when one of its inputs is newer than its output (submit_workflow.sh), so a changed
+# setting alone would leave the old results in place. Each step that a setting changes therefore writes a record of
+# its settings next to its output, with where and when it ran (`run`), and the workflow stops if the config asks for
+# other settings where results already are.
+
+RECORDS = {
+    f"{GDIR}/graph.settings.json":
+        dict(graph=given_file(GRAPH_GBZ), remove_samples=REMOVE, reference_sample=REF),
+    f"{HAPL}.settings.json": dict(kmer_length=K, hapl_args=HAPL_ARGS),
+    f"{RDIR}/reads.settings.json":
+        dict(type=READ_TYPE, reads=[given_file(p) for p in READ_PATHS]),
+    f"{SDIR}/settings.json": dict(args=SAMPLING_ARGS, kmer_length=K, reference_sample=REF),
+    f"{MDIR}/settings.json": dict(args=GIRAFFE_ARGS),
+    **{f"{CDIR.format(call=call)}/settings.json":
+           dict(sample=SAMPLE, **{k: c[k] for k in ("args", "outputs", "hifiasm", "paths")})
+       for call, c in CALLS.items()},
+}
+RECORD = f"python3 {workflow.basedir}/scripts/settings_record.py"   # adds `run` and writes the record
 
 
-def all_points():
-    """One entry per assembly: (chrom, aset, qual, mac, shasta)."""
-    for (chrom, aset), qtag, mac, sname in product(
-            set_chrom_pairs(), QUAL_BY_TAG, config["macs"], SHASTA_BY_NAME):
-        yield dict(chrom=chrom, aset=aset, qual=qtag, mac=mac, shasta=sname)
+def same(made, wanted):
+    """Settings from a record and from the config agree; a file size the config cannot know agrees with any."""
+    if isinstance(made, dict) and isinstance(wanted, dict):
+        return made.keys() == wanted.keys() and all(
+            (k == "bytes" and wanted[k] is None) or same(made[k], wanted[k]) for k in wanted)
+    if isinstance(made, list) and isinstance(wanted, list):
+        return len(made) == len(wanted) and all(same(m, w) for m, w in zip(made, wanted))
+    return made == wanted
 
 
-def asm_out(p, rel):
-    """A file inside one assembly's asm/ directory."""
-    return f"{RESULTS}/{p['chrom']}/{p['aset']}/asm/{p['qual']}/mac{p['mac']}/{p['shasta']}/{rel}"
+def check_records(records):
+    for path, settings in records.items():
+        if not os.path.exists(path):
+            continue
+        with open(path) as f:
+            made_with = {k: v for k, v in json.load(f).items() if k != "run"}
+        if not same(made_with, settings):
+            keys = sorted(k for k in set(made_with) | set(settings) if not same(made_with.get(k), settings.get(k)))
+            raise WorkflowError(
+                f"The results next to {path} were made with other settings ({', '.join(keys)}) than the config "
+                f"gives:\n  made with: {json.dumps({k: made_with.get(k) for k in keys})}\n"
+                f"  config:    {json.dumps({k: settings.get(k) for k in keys})}\n"
+                "Give the new settings a name or label of their own, or delete those results to make them again.")
 
 
-def makes_pseudo(shasta):
-    """True when this shasta2 parameter set also writes a pseudo-assembly (--create-pseudo-assembly)."""
-    return any(f.get("flag") == "--create-pseudo-assembly" for f in SHASTA_BY_NAME[shasta].get("flags", []))
+def settings_json(wildcards, output):
+    """The settings a step records (its output `settings`)."""
+    return json.dumps(RECORDS[output.settings])
 
 
-def pseudo_points():
-    """The assemblies whose shasta2 run also writes ShastaRun/Assembly-Pseudo.fasta."""
-    return [p for p in all_points() if makes_pseudo(p["shasta"])]
+check_records(RECORDS)
 
+# The graph's record is written by the first step that uses the graph: the removal, or the r-index when the graph is
+# used as given.
+GRAPH_RECORD = f"{GDIR}/graph.settings.json"
+
+
+# ---- targets ------------------------------------------------------------------------------------
+
+def call_results(call):
+    """A call's VCF, and its assembly when the call writes the graph."""
+    d = CDIR.format(call=call)
+    return [f"{d}/calls.vcf.gz"] + ([f"{d}/assembly.fa"] if "--graph-out" in CALLS[call]["outputs"] else [])
+
+
+localrules: all, graph, alignments, benchmark
 
 rule all:
-    input:
-        [f"{VGCALL}/{s}/wholegenome/anchors.tsv" for s in VG_SETS] if VC.get("wholegenome_test") else [],
-        [asm_out(p, "ShastaRun/Assembly-Final.fasta") for p in all_points()],
-        [asm_out(p, "ShastaRun/Assembly-Pseudo-NoSequence.gfa") for p in pseudo_points()],
-        [f"{RESULTS}/{p['chrom']}/{p['aset']}/anchors/{p['qual']}/mac{p['mac']}/AnchorsFromJson.csv"
-         for p in all_points()],
-        [f"{RESULTS}/{p['chrom']}/{p['aset']}/funnel/{p['qual']}__mac{p['mac']}.tsv"
-         for p in all_points()],
-        [f"{RESULTS}/{chrom}/{aset}/funnel/anchor_funnel.png" for chrom, aset in set_chrom_pairs()],
+    input: [f for call in CALLS for f in call_results(call)]
+
+rule graph:
+    """Target: the panel graph and its haplotype index."""
+    input: PANEL, HAPL
+
+rule alignments:
+    """Target: everything up to the sorted alignments."""
+    input: GAF, GAF + ".tbi"
 
 
-# =====================================================================================
-# 00. vg call per chromosome (vg_commit sets) -> per-chromosome anchors TSV + VCF
-# =====================================================================================
-# One vg call per (vg_commit set, chromosome in `chroms`), in parallel, on the whole graph with -p, in
-# results/vgcall/<set>/chroms/ outside results/<run>/ so every run naming the set reuses it.
-GBZ_BASE = os.path.join(VC.get("gbz_base_bin_dir", ""), "gbz-base")
-GAF_BASE = os.path.join(VC.get("gbz_base_bin_dir", ""), "gaf-base")
+# ---- 1. panel graph and haplotype index ---------------------------------------------------------
+
+if REMOVE:
+    rule panel_graph:
+        """The pangenome graph without the samples in graph.remove_samples: the sample being assembled must not be
+        among the haplotypes it is compared with. vg gbwt removes paths from a GBWT file only, so the GBZ's GBWT is
+        copied out (-Z), the samples' paths are removed (-R), and the rest is written as a GBZ again. Nodes that only
+        the removed samples visit go; the others keep their IDs."""
+        output:
+            gbz = PANEL,
+            settings = GRAPH_RECORD,
+        input: ancient(GRAPH_GBZ)
+        params:
+            removes = " ".join(f"-R {s}" for s in REMOVE),
+            samples = " ".join(REMOVE),
+            gbwt = f"{GDIR}/{GRAPH}.source.gbwt",
+            settings = settings_json,
+        log: f"{GDIR}/logs/panel_graph.log"
+        benchmark: f"{GDIR}/logs/panel_graph.benchmark.tsv"
+        threads: THREADS["panel_graph"]
+        resources: **SLURM["panel_graph"]
+        shell:
+            r"""
+            {HOST} > {log}
+            {VG_MAIN} version | sed -n 1p >> {log}
+            {VG_MAIN} gbwt -p -Z {input} -o {params.gbwt} >> {log} 2>&1
+            {VG_MAIN} gbwt -p -x {input} {params.removes} -g {output.gbz}.partial {params.gbwt} >> {log} 2>&1
+            rm -f {params.gbwt}
+            {VG_MAIN} gbwt -M -Z {output.gbz}.partial >> {log} 2>&1
+            left=$({VG_MAIN} gbwt -S -L -Z {output.gbz}.partial)
+            for s in {params.samples}; do
+                if grep -qxF "$s" <<< "$left"; then echo "sample $s is still in the graph" >> {log}; exit 1; fi
+            done
+            mv {output.gbz}.partial {output.gbz}
+            {RECORD} {params.settings:q} > {output.settings}
+            """
+
+# The graph as given is never remade, so its time stamp must not make anything after it rerun.
+PANEL_IN = PANEL if REMOVE else ancient(PANEL)
 
 
-rule gbz_db:
-    """GBZ-base database of the graph. vg call runs one `gbz-base query` per read window, and against the
-    GBZ itself every query would load the whole graph (1:44 and 6.5 GB for one query on this graph)."""
+rule graph_rindex:
+    """The panel graph's r-index, which the haplotype index is built from."""
     output:
-        f"{VGCALL}/db/graph.gbz.db",
-    input:
-        graph = VC.get("graph", []),
-    log:
-        f"{VGLOGS}/gbz_db.log",
-    benchmark:
-        f"{VGBENCH}/gbz_db.tsv",
-    resources:
-        mem_mb = 64000, runtime = 720, slurm_partition = PART["long"],
+        ri = f"{GDIR}/{GRAPH}.ri",
+        **({} if REMOVE else {"settings": GRAPH_RECORD}),
+    input: PANEL_IN
+    params: settings = "" if REMOVE else json.dumps(RECORDS[GRAPH_RECORD])
+    log: f"{GDIR}/logs/graph_rindex.log"
+    benchmark: f"{GDIR}/logs/graph_rindex.benchmark.tsv"
+    threads: THREADS["graph_rindex"]
+    resources: **SLURM["graph_rindex"]
     shell:
-        "{GBZ_BASE} construct --overwrite --output {output} {input.graph} > {log} 2>&1"
+        "{HOST} > {log}; {VG_MAIN} gbwt -p --num-threads {threads} -r {output.ri} -Z {input} >> {log} 2>&1"
+        + ("" if REMOVE else "; {RECORD} {params.settings:q} > {output.settings}")
 
 
-rule gaf_db:
-    """GAF-base of the read alignments, as the read-likelihood PR builds it: reference-free (-r graph), so
-    the database stores the read sequences and a query returns reads without decoding them through the
-    graph. The input must already be sorted (`gaf-base sort` or `vg gamsort`)."""
-    output:
-        f"{VGCALL}/db/reads.gaf.db",
-    input:
-        gaf   = VC.get("reads_gaf_sorted", []),
-        graph = VC.get("graph", []),
-    log:
-        f"{VGLOGS}/gaf_db.log",
-    benchmark:
-        f"{VGBENCH}/gaf_db.tsv",
-    resources:
-        mem_mb = 128000, runtime = 2880, slurm_partition = PART["long"],
+rule graph_distance:
+    """The panel graph's distance index over its top-level chains only (--no-nested-distance), which is all the
+    haplotype index needs. -P orients the chains along the reference: without it the unclipped graph has a top-level
+    chain that is a loop, and vg haplotypes stops on it after hours of work."""
+    output: f"{GDIR}/{GRAPH}.dist"
+    input: PANEL_IN
+    log: f"{GDIR}/logs/graph_distance.log"
+    benchmark: f"{GDIR}/logs/graph_distance.benchmark.tsv"
+    threads: THREADS["graph_distance"]
+    resources: **SLURM["graph_distance"]
     shell:
-        "{GAF_BASE} construct -r {input.graph} --overwrite --output {output} {input.gaf} > {log} 2>&1"
+        "{HOST} > {log}; "
+        "{VG_MAIN} index -p -t {threads} --no-nested-distance -P {REF} -j {output} {input} >> {log} 2>&1"
 
 
-rule chrom_node_ranges:
-    """chrom<TAB>first_node<TAB>last_node for each reference path of vg_call.ref_sample, from the graph.
-    Fails if two chromosomes' blocks overlap, since a node ID would then not name one chromosome."""
+rule haplotype_index:
+    """The haplotype information that vg haplotypes samples from (.hapl): the top-level chains cut into subchains
+    of about 10 kb, with the k-mers that tell each subchain's haplotypes apart. Built by the sampling vg, which reads
+    it. The longest step: 16 h for the unclipped HPRC graph."""
     output:
-        f"{VGCALL}/db/chrom_node_ranges.tsv",
+        hapl = HAPL,
+        settings = f"{HAPL}.settings.json",
     input:
-        graph = VC.get("graph", []),
-        vg    = lambda w: graph_vg(),
+        gbz = PANEL_IN,
+        ri = f"{GDIR}/{GRAPH}.ri",
+        dist = f"{GDIR}/{GRAPH}.dist",
+    params: settings = settings_json
+    log: f"{GDIR}/logs/haplotype_index.vg{SAMPLING}.log"
+    benchmark: f"{GDIR}/logs/haplotype_index.vg{SAMPLING}.benchmark.tsv"
+    threads: THREADS["haplotype_index"]
+    resources: **SLURM["haplotype_index"]
+    shell:
+        r"""
+        {HOST} > {log}
+        {VG_SAMPLING} version | sed -n 1p >> {log}
+        {VG_SAMPLING} haplotypes -v 2 -t {threads} --kmer-length {K} {HAPL_ARGS} -d {input.dist} -r {input.ri} \
+            -H {output.hapl} {input.gbz} >> {log} 2>&1
+        {RECORD} {params.settings:q} > {output.settings}
+        """
+
+
+# ---- 2. the reads' k-mers and the sampled graph -------------------------------------------------
+
+if FROM_BAM:
+    rule reads_fastq:
+        """Reads given as a BAM, as FASTQ for kmc and Giraffe: base qualities kept (vg call scores reads with
+        them), secondary and supplementary records dropped."""
+        output: FASTQS[0]
+        input: ancient(READ_PATHS[0])
+        log: f"{RDIR}/logs/reads_fastq.log"
+        benchmark: f"{RDIR}/logs/reads_fastq.benchmark.tsv"
+        threads: THREADS["reads_fastq"]
+        resources: **SLURM["reads_fastq"]
+        shell:
+            "{HOST} > {log}; "
+            "{T[samtools]} fastq -@ {threads} -F 0x900 {input} 2>> {log} | {T[bgzip]} -@ {threads} > {output}"
+
+# Reads given as FASTQ are never remade, so their time stamps must not make anything after them rerun.
+FASTQS_IN = FASTQS if FROM_BAM else [ancient(f) for f in FASTQS]
+
+
+rule count_kmers:
+    """k-mer counts of the reads, for haplotype sampling. They come from the reads that are mapped and called, so
+    one read set carries the whole run."""
+    output:
+        kff = KFF,
+        settings = f"{RDIR}/reads.settings.json",
+    input: FASTQS_IN
     params:
-        ref_sample = VC.get("ref_sample", ""),
-    log:
-        f"{VGLOGS}/chrom_node_ranges.log",
-    benchmark:
-        f"{VGBENCH}/chrom_node_ranges.tsv",
-    resources:
-        mem_mb = 32000, runtime = 120, slurm_partition = PART["medium"],
+        prefix = KFF[:-len(".kff")],
+        mem_gb = lambda wc, resources: max(4, resources.mem_mb // 1000 - 8),
+        settings = settings_json,
+    log: f"{RDIR}/logs/count_kmers.log"
+    benchmark: f"{RDIR}/logs/count_kmers.benchmark.tsv"
+    threads: THREADS["count_kmers"]
+    resources: **SLURM["count_kmers"]
     shell:
-        "( set -o pipefail; {input.vg} paths -x {input.graph} -S {params.ref_sample} -A "
-        "| python3 scripts/chrom_node_ranges.py > {output} ) 2> {log}"
+        r"""
+        {HOST} > {log}
+        tmp=$(mkdir -p {TMP} && mktemp -d {TMP}/pga_count_kmers.XXXXXX); trap 'rm -rf "$tmp"' EXIT
+        printf '%s\n' {input} > "$tmp/inputs.txt"
+        {T[kmc]} -k{K} -m{params.mem_gb} -okff -t{threads} -fq @"$tmp/inputs.txt" {params.prefix} "$tmp" >> {log} 2>&1
+        {RECORD} {params.settings:q} > {output.settings}
+        """
 
 
-rule graph_node_lengths:
-    """node_id<TAB>length for every node of the graph, from its GFA S lines (haplotype paths left out)."""
+rule sample_haplotypes:
+    """The sampled graph: the panel haplotypes that fit the reads' k-mers, and the reference, on which vg call
+    reports positions."""
     output:
-        f"{VGCALL}/db/node_lengths.tsv",
+        gbz = f"{SDIR}/sampled.gbz",
+        settings = f"{SDIR}/settings.json",
     input:
-        graph = VC.get("graph", []),
-        vg    = lambda w: graph_vg(),
-    log:
-        f"{VGLOGS}/graph_node_lengths.log",
-    benchmark:
-        f"{VGBENCH}/graph_node_lengths.tsv",
-    resources:
-        mem_mb = 64000, runtime = 360, slurm_partition = PART["medium"],
+        gbz = PANEL_IN,
+        hapl = HAPL,
+        kff = KFF,
+    params: settings = settings_json
+    log: f"{SDIR}/logs/sample_haplotypes.log"
+    benchmark: f"{SDIR}/logs/sample_haplotypes.benchmark.tsv"
+    threads: THREADS["sample_haplotypes"]
+    resources: **SLURM["sample_haplotypes"]
+    shell:
+        r"""
+        {HOST} > {log}
+        {VG_SAMPLING} version | sed -n 1p >> {log}
+        {VG_SAMPLING} haplotypes -v 2 -t {threads} {SAMPLING_ARGS} --include-reference --set-reference {REF} \
+            -i {input.hapl} -k {input.kff} -g {output.gbz} {input.gbz} >> {log} 2>&1
+        {RECORD} {params.settings:q} > {output.settings}
+        """
+
+
+# ---- 3. alignments ------------------------------------------------------------------------------
+
+rule remove_reference:
+    """The sampled graph without the reference paths, for mapping: with them, Giraffe can place a read that the
+    sampled haplotypes fit imperfectly on the reference, away from the sample's alleles. Nodes keep their IDs, so an
+    alignment to this graph is also one to the sampled graph, which vg call runs on. Fails if a reference path is
+    left."""
+    output: f"{MDIR}/noref.gbz"
+    input: f"{SDIR}/sampled.gbz"
+    params: gbwt = f"{MDIR}/noref.source.gbwt"
+    log: f"{MDIR}/logs/remove_reference.log"
+    benchmark: f"{MDIR}/logs/remove_reference.benchmark.tsv"
+    threads: THREADS["remove_reference"]
+    resources: **SLURM["remove_reference"]
+    shell:
+        r"""
+        {HOST} > {log}
+        {VG_MAIN} gbwt -p -Z {input} -o {params.gbwt} >> {log} 2>&1
+        {VG_MAIN} gbwt -p -x {input} -R {REF} -g {output}.partial {params.gbwt} >> {log} 2>&1
+        rm -f {params.gbwt}
+        {VG_MAIN} gbwt -M -Z {output}.partial >> {log} 2>&1
+        left=$({VG_MAIN} paths -M -x {output}.partial | awk '$2 == "REFERENCE"' | wc -l)
+        echo "reference paths left: $left" >> {log}
+        [ "$left" = 0 ]
+        mv {output}.partial {output}
+        """
+
+
+rule giraffe_index:
+    """Giraffe's indexes of the graph without the reference (long-read or short-read ones, by the read type):
+    distance index, minimizers and zipcodes. They describe the graph the reads are mapped to, so they are made after
+    the reference is removed."""
+    output:
+        dist = f"{MDIR}/noref.dist",
+        minimizers = f"{MDIR}/noref.{INDEX_KIND}.withzip.min",
+        zipcodes = f"{MDIR}/noref.{INDEX_KIND}.zipcodes",
+    input: f"{MDIR}/noref.gbz"
+    params: target_mem = lambda wc, resources: f"{max(4, resources.mem_mb // 1000 - 30)}G"
+    log: f"{MDIR}/logs/giraffe_index.log"
+    benchmark: f"{MDIR}/logs/giraffe_index.benchmark.tsv"
+    threads: THREADS["giraffe_index"]
+    resources: **SLURM["giraffe_index"]
+    shell:
+        "{HOST} > {log}; {VG_MAIN} autoindex -w {AUTOINDEX} -G {input} -t {threads} -M {params.target_mem} "
+        "-p {MDIR}/noref >> {log} 2>&1"
+
+
+rule giraffe:
+    """The reads mapped to the graph without the reference (short reads as pairs). scripts/gaf_mapping_stats.awk
+    drops Giraffe's header lines (tabix reads them as broken records) and the unmapped reads (nothing to sort or
+    index them by), and counts the reads per mapping quality."""
+    output:
+        gaf = temp(f"{MDIR}/reads.unsorted.gaf.gz"),
+        stats = f"{MDIR}/mapping_stats.tsv",
+        settings = f"{MDIR}/settings.json",
+    input:
+        reads = FASTQS_IN,
+        gbz = f"{MDIR}/noref.gbz",
+        dist = f"{MDIR}/noref.dist",
+        minimizers = f"{MDIR}/noref.{INDEX_KIND}.withzip.min",
+        zipcodes = f"{MDIR}/noref.{INDEX_KIND}.zipcodes",
+        script = ancient(f"{workflow.basedir}/scripts/gaf_mapping_stats.awk"),
+    params:
+        fastqs = lambda wc, input: " ".join(f"-f {f}" for f in input.reads),
+        settings = settings_json,
+    log: f"{MDIR}/logs/giraffe.log"
+    benchmark: f"{MDIR}/logs/giraffe.benchmark.tsv"
+    threads: THREADS["giraffe"]
+    resources: **SLURM["giraffe"]
     shell:
         r"""
         set -o pipefail
-        {input.vg} convert -f -H {input.graph} 2> {log} | awk -F'\t' '$1=="S"{{print $2"\t"length($3)}}' > {output}
+        {HOST} > {log}
+        {VG_MAIN} version | sed -n 1p >> {log}
+        {VG_MAIN} giraffe -t {threads} --parameter-preset {PRESET} {GIRAFFE_ARGS} -Z {input.gbz} -d {input.dist} \
+            -m {input.minimizers} -z {input.zipcodes} {params.fastqs} --output-format gaf 2>> {log} \
+            | awk -v stats={output.stats} -f {input.script} | {T[bgzip]} -@ 8 > {output.gaf}
+        grep '^#' {output.stats} >> {log}
+        {RECORD} {params.settings:q} > {output.settings}
         """
 
 
-rule vntr_resources:
-    """VNTR pruning's per-chromosome inputs, from the graph: the reference path as a node walk, and the
-    lengths of the nodes in the chromosome's node-ID block (see scripts/split_anchors_by_chrom.py:chrom_block)."""
+rule sort_gaf:
+    """The alignments sorted by node, compressed and indexed, so that vg call can fetch each site's reads."""
     output:
-        walk         = f"{VGCALL}/db/vntr/chm13_{{chrom}}_walk.txt",
-        node_lengths = f"{VGCALL}/db/vntr/{{chrom}}_node_lengths.tsv",
-    input:
-        graph        = VC.get("graph", []),
-        vg           = lambda w: graph_vg(),
-        ranges       = rules.chrom_node_ranges.output,
-        node_lengths = rules.graph_node_lengths.output,
-    params:
-        path = lambda w: f"{VC.get('ref_sample', '')}#0#{w.chrom}",
-    log:
-        f"{VGLOGS}/vntr_resources_{{chrom}}.log",
-    benchmark:
-        f"{VGBENCH}/vntr_resources_{{chrom}}.tsv",
-    resources:
-        mem_mb = 32000, runtime = 120, slurm_partition = PART["medium"],
+        gaf = GAF,
+        tbi = GAF + ".tbi",
+    input: f"{MDIR}/reads.unsorted.gaf.gz"
+    log: f"{MDIR}/logs/sort_gaf.log"
+    benchmark: f"{MDIR}/logs/sort_gaf.benchmark.tsv"
+    threads: THREADS["sort_gaf"]
+    resources: **SLURM["sort_gaf"]
     shell:
-        "( set -o pipefail; {input.vg} paths -x {input.graph} -p <(echo {params.path}) -A | "
-        "python3 scripts/vntr_resources.py --ranges {input.ranges} --chrom {wildcards.chrom} "
-        "--node-lengths {input.node_lengths} --out-walk {output.walk} "
-        "--out-node-lengths {output.node_lengths} ) > {log} 2>&1"
-
-
-def read_stage_files():
-    """The read files vg call copies to the node's local disk first, for vg_call.read_source."""
-    if READ_SOURCE == "tabix":
-        return [VC["reads_gaf_sorted"], VC["reads_gaf_index"]]
-    return [f"{VGCALL}/db/graph.gbz.db", f"{VGCALL}/db/reads.gaf.db"]
-
-
-def read_args():
-    """vg call's read options, naming the staged copies ("$stage" is the shell's staging directory)."""
-    if READ_SOURCE == "tabix":
-        gaf, tbi = (os.path.basename(f) for f in read_stage_files())
-        return f'--gaf-reads "$stage/{gaf}" --gaf-index "$stage/{tbi}"'
-    gbz_db, gaf_db = (os.path.basename(f) for f in read_stage_files())
-    return f'--gaf-base "$stage/{gaf_db}" --gbz-base "$stage/{gbz_db}" --gaf-base-binary {GBZ_BASE}'
-
-
-# Pin offsets. vg call (as of 8d3cc33ef) writes each pin as the index of the base before it, while shasta2 places an
-# anchor at the junction between two bases, so the vg call step moves every pin to its junction
-# (scripts/fix_pin_offsets.py --drop-collisions; docs/DETAILS.md, "Pin offsets"). It needs every read's length,
-# from vg_call.full_reads_fasta's .fai. `fix_pin_offsets: false` on an anchor set skips it, for a vg build that
-# writes junctions itself. The fix happens only when vg call runs, so a call made before (or one made elsewhere
-# and placed in <vgcall_dir>, already fixed) is never shifted twice.
-READ_FAI = f"{VC['full_reads_fasta']}.fai" if VC.get("full_reads_fasta") else ""
-
-
-def fix_pins_of(vgset):
-    return 1 if VG_SETS[vgset].get("fix_pin_offsets", True) else 0
-
-
-# Shared by vg_call (one chromosome, -p) and vg_call_wholegenome (-S): each sets params.select (which
-# reference paths to call) and params.tag (names the staging directory).
-VG_CALL_SHELL = r"""
-        set -euo pipefail
-        if [ {params.fix_pins} = 1 ] && [ ! -s "{params.read_fai}" ]; then
-            echo "FATAL: moving the pins to junctions needs every read's length, from vg_call.full_reads_fasta's .fai" \
-                "('{params.read_fai}'); make it with samtools faidx" > {log}; exit 1
-        fi
-        export TMPDIR="${{TMPDIR:-{TMP_FALLBACK}}}"
-        stage="$TMPDIR/vgcall_{params.tag}_${{SLURM_JOB_ID:-$$}}"
-        need_kb=$(du -skL {input.stage} | awk '{{s += $1}} END {{print s + 20 * 1024 * 1024}}')
-        avail_kb=$(df -Pk "$TMPDIR" | awk 'NR == 2 {{print $4}}')
-        if [ "$avail_kb" -lt "$need_kb" ]; then
-            echo "FATAL: $TMPDIR on $(hostname) has ${{avail_kb}} KB free; staging the reads needs ${{need_kb}} KB" > {log}
-            exit 1
-        fi
-        mkdir -p "$stage"
-        trap 'rm -rf "$stage"' EXIT
-        echo "[$(date +%T)] staging {params.read_source} reads to $stage on $(hostname)" > {log}
-        cp {input.stage} "$stage/"
-        echo "[$(date +%T)] staged" >> {log}
-
-        anchors={output.anchors}
-        if [ {params.fix_pins} = 1 ]; then anchors={output.anchors}.vgcall_raw; fi
-        cmd=({input.vg} call {input.graph} {params.select} -s {params.sample} -t {threads} --progress
-             --read-likelihood {params.args}
-             {params.reads}
-             --anchors-out "$anchors")
-        {{ cat {input.vg}.info; printf 'command\t%s\n' "${{cmd[*]}}";
-           printf 'staged_from\t%s\n' "{input.stage}"; }} > {output.info}
-        "${{cmd[@]}}" 2>> {log} > {output.vcf}
-        echo "[$(date +%T)] vg call done" >> {log}
-        if ! grep -q -v -m1 '^#' {output.vcf}; then
-            echo "FATAL: {output.vcf} has no records" >> {log}; exit 1
-        fi
-        if ! grep -m1 '^#vg-version' "$anchors" | grep -q "g{params.commit7}"; then
-            echo "FATAL: anchors #vg-version does not name commit {params.commit7}" >> {log}; exit 1
-        fi
-        if [ {params.fix_pins} = 1 ]; then
-            python3 scripts/fix_pin_offsets.py "$anchors" {params.read_fai} {output.anchors} --drop-collisions >> {log} 2>&1
-            printf 'pin_fix\t%s\n' "scripts/fix_pin_offsets.py --drop-collisions (strand 0 +1, strand 1 -1; read lengths from {params.read_fai})" >> {output.info}
-            rm -f "$anchors"
-            echo "[$(date +%T)] pin offsets moved to junctions" >> {log}
-        fi
+        r"""
+        set -o pipefail
+        {HOST} > {log}
+        {VG_MAIN} gamsort -G -p -t {threads} {input} 2>> {log} | {T[bgzip]} -@ {threads} > {output.gaf}
+        {T[tabix]} -p gaf {output.gaf} >> {log} 2>&1
         """
 
+
+# ---- 4. vg call and the assembly ----------------------------------------------------------------
 
 rule vg_call:
-    """`vg call --read-likelihood` on one chromosome of the whole graph (-p <ref_sample>#0#<chrom>), with
-    this set's vg build and vg_args. One job per chromosome in `chroms`, all in parallel, so only the
-    chromosomes being assembled are called and no per-chromosome graph is needed.
-
-    <chrom>.vg.info records the build (copied from the binary's .info) and the exact command. The run is
-    refused if the anchors' #vg-version does not name the set's vg_commit, or if the VCF has no records.
-    The pins are then moved to junctions (see "Pin offsets" above), and vg.info says so.
-
-    The read files (vg_call.read_source) are copied to the node's local disk first and removed on exit:
-    every read window is a random read (a `gbz-base query`, or a tabix seek), which over the shared
-    filesystem would each pay network latency.
-
-    `wholegenome: true` sets get these files from rule split_wholegenome instead.
-    """
-    wildcard_constraints:
-        vgset = any_of(PERCHROM_SETS),
+    """vg call on the sampled graph (with the reference) and the alignments: the phased VCF, sorted and indexed, and
+    the call's other outputs (config calls[].outputs); those vg call writes as plain text are compressed. A
+    whole-genome call reads most of the alignments through their index, which is much faster from local disk than
+    from shared storage, so they are first copied to tmp_dir; a call on a few paths reads them in place."""
     output:
-        anchors = f"{VGCALL}/{{vgset}}/chroms/{{chrom}}.anchors.tsv",
-        vcf     = f"{VGCALL}/{{vgset}}/chroms/{{chrom}}.vcf",
-        info    = f"{VGCALL}/{{vgset}}/chroms/{{chrom}}.vg.info",
+        vcf = CDIR + "/calls.vcf.gz",
+        tbi = CDIR + "/calls.vcf.gz.tbi",
+        settings = CDIR + "/settings.json",
     input:
-        vg     = lambda w: vg_bin(w.vgset),
-        graph  = VC.get("graph", []),
-        stage  = read_stage_files(),
+        gbz = f"{SDIR}/sampled.gbz",
+        gaf = GAF,
+        tbi = GAF + ".tbi",
     params:
-        read_source = READ_SOURCE,
-        reads   = read_args(),
-        args    = lambda w: VG_SETS[w.vgset].get("vg_args", ""),
-        commit7 = lambda w: str(VG_SETS[w.vgset]["vg_commit"])[:7],
-        select  = lambda w: f"-p {VC.get('ref_sample', '')}#0#{w.chrom}",
-        tag     = lambda w: f"{w.vgset}_{w.chrom}",
-        sample  = config["sample"],
-        fix_pins = lambda w: fix_pins_of(w.vgset),
-        read_fai = READ_FAI,
-    log:
-        f"{VGLOGS}/{{vgset}}/vg_call_{{chrom}}.log",
-    benchmark:
-        f"{VGBENCH}/{{vgset}}/vg_call_{{chrom}}.tsv",
-    threads: VC.get("threads", 16)
+        vg = lambda wc: CALLS[wc.call]["binary"],
+        on = lambda wc: " ".join("-p " + shlex.quote(p) for p in CALLS[wc.call]["paths"]) or f"-S {REF}",
+        copy_gaf = lambda wc: 0 if CALLS[wc.call]["paths"] else 1,
+        args = lambda wc: CALLS[wc.call]["args"],
+        outputs = lambda wc: " ".join(f"{o} {CDIR.format(call=wc.call)}/{f}"
+                                      for o, f in CALLS[wc.call]["outputs"].items()),
+        compress = lambda wc: " ".join(f"{CDIR.format(call=wc.call)}/{f}"
+                                       for o, f in CALLS[wc.call]["outputs"].items() if o not in COMPRESSED),
+        # every output file, and the compressed copy a plain one becomes
+        old = lambda wc: " ".join(f"{CDIR.format(call=wc.call)}/{f} {CDIR.format(call=wc.call)}/{f}.gz"
+                                  for f in CALLS[wc.call]["outputs"].values()),
+        hifiasm = lambda wc: CALLS[wc.call]["hifiasm"],
+        settings = settings_json,
+    log: CDIR + "/logs/vg_call.log"
+    benchmark: CDIR + "/logs/vg_call.benchmark.tsv"
+    threads: lambda wc: CALLS[wc.call]["threads"]
     resources:
-        mem_mb = VC.get("mem_mb", 200000), runtime = VC.get("runtime", 720), slurm_partition = PART["long"],
-    shell:
-        VG_CALL_SHELL
-
-
-rule vg_call_wholegenome:
-    """Whole-genome `vg call` (-S <ref_sample>) with the same arguments as vg_call, pins moved to junctions
-    the same way (about 30 min and 25 GB on PGA cov 10's call, after vg call's 41 min). For a
-    `wholegenome: true` set this is the set's one vg call, which rule split_wholegenome cuts into
-    chromosomes; for any other set it is a timing test (vg_call.wholegenome_test), whose benchmark TSV is
-    the point (its log has the time vg call itself took)."""
-    output:
-        anchors = f"{VGCALL}/{{vgset}}/wholegenome/anchors.tsv",
-        vcf     = f"{VGCALL}/{{vgset}}/wholegenome/calls.vcf",
-        info    = f"{VGCALL}/{{vgset}}/wholegenome/vg.info",
-    input:
-        vg     = lambda w: vg_bin(w.vgset),
-        graph  = VC.get("graph", []),
-        stage  = read_stage_files(),
-    params:
-        read_source = READ_SOURCE,
-        reads   = read_args(),
-        args    = lambda w: VG_SETS[w.vgset].get("vg_args", ""),
-        commit7 = lambda w: str(VG_SETS[w.vgset]["vg_commit"])[:7],
-        select  = f"-S {VC.get('ref_sample', '')}",
-        tag     = lambda w: f"{w.vgset}_wholegenome",
-        sample  = config["sample"],
-        fix_pins = lambda w: fix_pins_of(w.vgset),
-        read_fai = READ_FAI,
-    log:
-        f"{VGLOGS}/{{vgset}}/vg_call_wholegenome.log",
-    benchmark:
-        f"{VGBENCH}/{{vgset}}/vg_call_wholegenome.tsv",
-    threads: VC.get("wholegenome_threads", 128)
-    resources:
-        mem_mb = VC.get("wholegenome_mem_mb", 500000), runtime = VC.get("wholegenome_runtime", 2880),
-        slurm_partition = PART["long"],
-    shell:
-        VG_CALL_SHELL
-
-
-rule split_wholegenome:
-    """A `wholegenome: true` set's per-chromosome anchors TSV and VCF, cut from its one whole-genome call,
-    at the paths rule vg_call would write, so everything downstream is the same either way. All of
-    `chroms` in one job: scripts/split_anchors_by_chrom.py reads the anchors twice in all, and checks every
-    VCF record's snarl lies in its chromosome's node block. <chrom>.vg.info is the whole-genome call's,
-    plus the line that says it was split."""
-    wildcard_constraints:
-        vgset = any_of(WG_SETS),
-    output:
-        anchors = [f"{VGCALL}/{{vgset}}/chroms/{c}.anchors.tsv" for c in CHROMS],
-        vcf     = [f"{VGCALL}/{{vgset}}/chroms/{c}.vcf" for c in CHROMS],
-        info    = [f"{VGCALL}/{{vgset}}/chroms/{c}.vg.info" for c in CHROMS],
-    input:
-        anchors = f"{VGCALL}/{{vgset}}/wholegenome/anchors.tsv",
-        vcf     = f"{VGCALL}/{{vgset}}/wholegenome/calls.vcf",
-        info    = f"{VGCALL}/{{vgset}}/wholegenome/vg.info",
-        ranges  = rules.chrom_node_ranges.output,
-    params:
-        chroms = " ".join(f"--chrom {c}" for c in CHROMS),
-        outdir = f"{VGCALL}/{{vgset}}/chroms",
-    log:
-        f"{VGLOGS}/{{vgset}}/split_wholegenome.log",
-    benchmark:
-        f"{VGBENCH}/{{vgset}}/split_wholegenome.tsv",
-    resources:
-        mem_mb = 16000, runtime = 120, slurm_partition = PART["medium"],
-    shell:
-        r"""
-        python3 scripts/split_anchors_by_chrom.py --anchors {input.anchors} --ranges {input.ranges} \
-            {params.chroms} --out '{params.outdir}/{{chrom}}.anchors.tsv' \
-            --vcf {input.vcf} --vcf-out '{params.outdir}/{{chrom}}.vcf' > {log} 2>&1
-        for f in {output.info}; do
-            {{ cat {input.info}; printf 'split_from	%s
-' {input.anchors}; }} > "$f"
-        done
-        """
-
-
-rule reads_from_anchors:
-    """A whole-genome set's reads, per chromosome: the reads each chromosome's split anchors TSV names
-    (its #read lines), pulled from vg_call.full_reads_fasta by scripts/reads_from_anchors.py in one
-    sequential pass for all of `chroms`. For a run on a graph whose read placement differs from the
-    per-chromosome read FASTAs (then some anchored reads are missing from them, which stops the
-    conversion); point reads_fasta at {VGCALL}/<set>/chroms/{chrom}.reads.fasta. One pass, because
-    fetching reads by name made a random read of the 137 GB file per read, ~20 reads a second on the
-    shared filesystem, while the file reads through at ~390 MB/s. Fails unless every named read is
-    found."""
-    wildcard_constraints:
-        vgset = any_of(WG_SETS),
-    output:
-        fasta = [f"{VGCALL}/{{vgset}}/chroms/{c}.reads.fasta" for c in CHROMS],
-        fai   = [f"{VGCALL}/{{vgset}}/chroms/{c}.reads.fasta.fai" for c in CHROMS],
-    input:
-        anchors = [f"{VGCALL}/{{vgset}}/chroms/{c}.anchors.tsv" for c in CHROMS],
-        full    = VC.get("full_reads_fasta", []),
-    params:
-        chroms = " ".join(f"--chrom {c}" for c in CHROMS),
-        outdir = f"{VGCALL}/{{vgset}}/chroms",
-    log:
-        f"{VGLOGS}/{{vgset}}/reads_from_anchors.log",
-    benchmark:
-        f"{VGBENCH}/{{vgset}}/reads_from_anchors.tsv",
-    resources:
-        mem_mb = 16000, runtime = 120, slurm_partition = PART["medium"],
+        mem_mb = lambda wc: CALLS[wc.call]["resources"]["mem_mb"],
+        runtime = lambda wc: CALLS[wc.call]["resources"]["runtime"],
+        slurm_partition = lambda wc: CALLS[wc.call]["resources"]["slurm_partition"],
     shell:
         r"""
         set -o pipefail
-        python3 scripts/reads_from_anchors.py --full {input.full} \
-            --anchors '{params.outdir}/{{chrom}}.anchors.tsv' --out '{params.outdir}/{{chrom}}.reads.fasta' \
-            {params.chroms} > {log} 2>&1
-        for f in {output.fasta}; do samtools faidx "$f"; done
-        """
-
-
-rule gaf_read_chroms:
-    """Each chromosome's reads by alignment: the names of the reads whose record in vg_call.reads_gaf_sorted
-    lies in the chromosome's node block. The blocks are split_anchors_by_chrom.py's, so reads and anchors are
-    split alike: from chrom_node_ranges.tsv (the span of each CHM13 path's node IDs), each chromosome owns up
-    to the next one's first node, and the lowest owns everything below it. On run13's graph
-    (scripts/chrom_component_ranges.py, scripts/chrom_components_job.sh) each chromosome is one connected
-    component, and these blocks place every one of its nodes; the CHM13 spans alone left 19,341 of them
-    (non-reference nodes numbered past a span) on no chromosome, which lost reads its anchors name. The only
-    nodes the blocks place that no reference path reaches are 32,293 in 30 small components, each numbered
-    inside one chromosome's block, i.e. built into that chromosome's graph; their reads go to it. A path
-    cannot leave its component, so a record is placed by its first node; its last node is looked up too, and
-    a record whose two ends lie in different blocks is listed for both and counted in the log ("first and last
-    node on different chromosomes"; none on run13's graph), so a graph numbered otherwise shows up there.
-    One pass over the GAF for all of `chroms`."""
-    output:
-        names = [f"{VGCALL}/reads_by_gaf/{c}.names" for c in CHROMS],
-    input:
-        gaf    = VC.get("reads_gaf_sorted", []),
-        ranges = rules.chrom_node_ranges.output,
-    params:
-        outdir = f"{VGCALL}/reads_by_gaf",
-        chroms = " ".join(CHROMS),
-    threads: 8
-    log:
-        f"{VGLOGS}/gaf_read_chroms.log",
-    benchmark:
-        f"{VGBENCH}/gaf_read_chroms.tsv",
-    resources:
-        mem_mb = 8000, runtime = 120, slurm_partition = PART["medium"],
-    shell:
-        r"""
-        set -o pipefail
-        pigz -dc -p {threads} {input.gaf} | cut -f1,6 \
-          | awk -F'\t' -v ranges={input.ranges} -v want="{params.chroms}" -v out={params.outdir} '
-              BEGIN {{ n = split(want, w, " "); for (i = 1; i <= n; i++) wanted[w[i]] = 1
-                       while ((getline line < ranges) > 0) {{ split(line, f, "\t"); k++; c[k] = f[1]; lo[k] = f[2] + 0; hi[k] = f[3] + 0 }}
-                       for (i = 1; i < k; i++) {{ if (lo[i + 1] <= lo[i]) {{ print "ranges not sorted by first node" > "/dev/stderr"; exit 1 }}
-                                                  hi[i] = lo[i + 1] - 1 }}   # owns up to the next chromosome
-                       lo[1] = 0; hi[k] = 1e18 }}
-              function block(node,   i) {{ for (i = 1; i <= k; i++) if (node >= lo[i] && node <= hi[i]) return c[i]; return "" }}
-              {{ if (!match($2, /[0-9]+/)) {{ bad++; next }}
-                 first = block(substr($2, RSTART, RLENGTH) + 0)
-                 delete hits
-                 if (first != "") {{ hits[first] = 1
-                        tail = substr($2, length($2) - 23)   # a node ID fits; a regex over the whole path is ~200x slower
-                        if (match(tail, /[0-9]+$/)) {{ last = block(substr(tail, RSTART, RLENGTH) + 0)
-                                                     if (last != "" && last != first) {{ hits[last] = 1; ends_apart++ }} }} }}
-                 else {{ scanned++; n = split($2, nodes, /[<>]/)
-                        for (j = 2; j <= n; j++) {{ b = block(nodes[j] + 0); if (b != "") hits[b] = 1 }} }}
-                 nh = 0
-                 for (h in hits) {{ nh++; placed[h]++; if (h in wanted) print $1 > (out "/" h ".names.unsorted") }}
-                 if (nh == 0) outside++; else if (nh > 1) multi++ }}
-              END {{ for (h in placed) printf "%s\t%d records\n", h, placed[h] > "/dev/stderr"
-                     printf "records scanned node by node: %d; placed on more than one chromosome: %d; " \
-                            "first and last node on different chromosomes: %d; " \
-                            "touching no chromosome block: %d; without a node: %d\n", scanned, multi, ends_apart, outside, bad > "/dev/stderr" }}' 2> {log}
-        for c in {params.chroms}; do
-            touch {params.outdir}/$c.names.unsorted
-            sort -u {params.outdir}/$c.names.unsorted > {params.outdir}/$c.names
-            rm -f {params.outdir}/$c.names.unsorted
-            echo "$c: $(wc -l < {params.outdir}/$c.names) reads" >> {log}
-        done
-        """
-
-
-rule reads_from_gaf:
-    """One chromosome's reads by alignment (rule gaf_read_chroms), pulled from vg_call.full_reads_fasta.
-    For a whole-genome set, point reads_fasta at {VGCALL}/reads_by_gaf/{chrom}.reads.fasta. The reads are
-    pulled in the order they lie in the full FASTA, so the reads only seek forward: in name order each was
-    a random read of the 137 GB file, about 20 reads a second on the shared filesystem. Fails unless
-    every listed read is found."""
-    output:
-        fasta = f"{VGCALL}/reads_by_gaf/{{chrom}}.reads.fasta",
-        fai   = f"{VGCALL}/reads_by_gaf/{{chrom}}.reads.fasta.fai",
-    input:
-        names = f"{VGCALL}/reads_by_gaf/{{chrom}}.names",
-        full  = VC.get("full_reads_fasta", []),
-    log:
-        f"{VGLOGS}/reads_from_gaf_{{chrom}}.log",
-    benchmark:
-        f"{VGBENCH}/reads_from_gaf_{{chrom}}.tsv",
-    resources:
-        mem_mb = 8000, runtime = 120, slurm_partition = PART["medium"],
-    shell:
-        r"""
-        set -o pipefail
-        awk -F'\t' 'NR == FNR {{ want[$1] = 1; next }} ($1 in want) {{ print $3 "\t" $1 }}' \
-            {input.names} {input.full}.fai | sort -k1,1n | cut -f2 > {output.fasta}.order
-        samtools faidx -r {output.fasta}.order {input.full} > {output.fasta}.partial 2> {log}
-        mv {output.fasta}.partial {output.fasta}
-        rm -f {output.fasta}.order
-        samtools faidx {output.fasta}
-        n=$(wc -l < {input.names}); m=$(wc -l < {output.fai})
-        echo "reads aligned to {wildcards.chrom}: $n; extracted: $m" >> {log}
-        [ "$n" -eq "$m" ]
-        """
-
-
-rule check_gaf_reads:
-    """Every read a whole-genome set's chromosome anchors name is among that chromosome's reads by
-    alignment (rule reads_from_gaf); writes the counts, fails otherwise."""
-    wildcard_constraints:
-        vgset = any_of(WG_SETS),
-    output:
-        f"{VGCALL}/{{vgset}}/chroms/{{chrom}}.gaf_reads_check.txt",
-    input:
-        anchors = f"{VGCALL}/{{vgset}}/chroms/{{chrom}}.anchors.tsv",
-        fai     = f"{VGCALL}/reads_by_gaf/{{chrom}}.reads.fasta.fai",
-    resources:
-        mem_mb = 8000, runtime = 60, slurm_partition = PART["medium"],
-    shell:
-        r"""
-        set -o pipefail
-        missing=$(awk -F'\t' 'NR == FNR {{ have[$1] = 1; next }} $1 == "#read" && !($3 in have) {{ m++ }} END {{ print m + 0 }}' \
-                  {input.fai} {input.anchors})
-        named=$(awk -F'\t' '$1 == "#read"' {input.anchors} | wc -l)
-        printf 'reads named by the anchors: %s\nreads aligned to the chromosome: %s\nnamed but not aligned there: %s\n' \
-            "$named" "$(wc -l < {input.fai})" "$missing" > {output}.partial
-        mv {output}.partial {output}
-        [ "$missing" -eq 0 ] || {{ echo "{wildcards.chrom}: $missing anchored reads missing" >&2; rm -f {output}; exit 1; }}
-        """
-
-
-# =====================================================================================
-# 0. raw vg-call TSV -> anchor_oriented JSON
-# =====================================================================================
-rule read_lengths:
-    """read_name<TAB>length for every read, from the reads FASTA index.
-
-    vgcall_anchors_to_json.py needs this to put offsets in the `anchor_oriented` frame: a
-    strand-1 offset is reflected to (length - 1 - offset), which is what makes the JSON's
-    coordinates mean the same thing on both strands. Without --read-lengths the converter emits
-    the `as_sequenced` frame instead, and every consumer downstream refuses that frame rather
-    than silently reflecting twice.
-
-    Derived from the READ SET, not from any anchor version, so one file serves every anchor set
-    on this chromosome.
-    """
-    output:
-        f"{RESULTS}/{{chrom}}/read_lengths.tsv",
-    params:
-        fasta = lambda w: reads_fasta(w.chrom),
-    benchmark:
-        f"{BENCH}/{{chrom}}/read_lengths.tsv",
-    resources:
-        mem_mb = 8000, runtime = 60, slurm_partition = PART["medium"],
-    shell:
-        "[ -s {params.fasta}.fai ] || samtools faidx {params.fasta} && "
-        "cut -f1,2 {params.fasta}.fai > {output}"
-
-
-def anchor_src(aset):
-    """Directory prepare_anchors reads: `pruned` when the set is pruned, else `raw`.
-
-    A set is pruned by either an explicit `drop_anchors:` list, or `vntr_prune: interior | P<n>`,
-    which makes the workflow find the VNTR anchors itself (rules vntr_detect + vntr_droplist).
-    Pruning happens right after conversion, so the filters and everything downstream treat the
-    pruned set like any other anchor set.
-    """
-    return "pruned" if (ANCHOR_SETS[aset].get("drop_anchors") or vntr_mode(aset)) else "raw"
-
-
-def src_triple(w):
-    """The anchors the quality filter starts from: anchors/raw/, or anchors/pruned/ for a pruned set."""
-    d = f"{RESULTS}/{w.chrom}/{w.aset}/anchors/{anchor_src(w.aset)}"
-    return {"jsonl": f"{d}/anchors.jsonl", "anchor_meta": f"{d}/anchors.anchor_meta.tsv",
-            "meta_json": f"{d}/anchors.meta.json"}
-
-
-localrules: link_raw_anchors
-
-
-rule link_raw_anchors:
-    """A vntr_prune_modes copy's raw anchors are symlinks to its source set's conversion."""
-    output:
-        jsonl       = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/raw/anchors.jsonl",
-        anchor_meta = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/raw/anchors.anchor_meta.tsv",
-        meta_json   = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/raw/anchors.meta.json",
-    input:
-        jsonl       = lambda w: f"{RESULTS}/{w.chrom}/{DERIVED_FROM[w.aset]}/anchors/raw/anchors.jsonl",
-        anchor_meta = lambda w: f"{RESULTS}/{w.chrom}/{DERIVED_FROM[w.aset]}/anchors/raw/anchors.anchor_meta.tsv",
-        meta_json   = lambda w: f"{RESULTS}/{w.chrom}/{DERIVED_FROM[w.aset]}/anchors/raw/anchors.meta.json",
-    wildcard_constraints:
-        aset = DERIVED_RE,
-    shell:
-        "ln -sfn $(readlink -f {input.jsonl}) {output.jsonl} && "
-        "ln -sfn $(readlink -f {input.anchor_meta}) {output.anchor_meta} && "
-        "ln -sfn $(readlink -f {input.meta_json}) {output.meta_json}"
-
-
-rule tsv_to_json:
-    """vg-call's raw anchors TSV -> the anchor_oriented JSON triple the rest of the run uses."""
-    wildcard_constraints:
-        # vntr_prune_modes copies link instead; the name is followed by "/" inside the path regex
-        aset = rf"(?!(?:{DERIVED_RE})(?:/|$))[^/]+",
-    output:
-        jsonl       = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/raw/anchors.jsonl",
-        anchor_meta = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/raw/anchors.anchor_meta.tsv",
-        meta_json   = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/raw/anchors.meta.json",
-    input:
-        tsv      = lambda w: raw_tsv(w.aset, w.chrom),
-        readlens = f"{RESULTS}/{{chrom}}/read_lengths.tsv",
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/tsv_to_json.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/tsv_to_json.tsv",
-    resources:
-        mem_mb = 120000, runtime = 360, slurm_partition = PART["medium"],
-    shell:
-        "python3 {S[tsv_to_json]} --in-tsv {input.tsv} --out-json {output.jsonl} "
-        "--read-lengths {input.readlens} > {log} 2>&1"
-
-
-# =====================================================================================
-# 0b. VNTR anchor detection + drop lists (vntr_pruning_dev stages 1-3 and 7)
-# =====================================================================================
-# In long tandem repeats, reads place the same vg-call anchor whole repeat units apart and shasta2
-# assembles through those wrong placements. These rules find such anchors from the set's RAW
-# anchors alone (no filter output is used, so this sits before the filters), and write the list that
-# prune_raw removes. Enabled per set with `vntr_prune:`; on chr20 `interior` works best.
-VNTR_DIR = f"{RESULTS}/{{chrom}}/{{aset}}/vntr"
-
-
-rule vntr_detect:
-    """Stages 1-3: per-read anchor journeys and edge statistics; 12-mer self-match around each
-    anchor; background-calibrated distance stutter, CHM13 placement and VNTR clusters.
-    ~2.5 min on chr20 plus stage 2's 48 threads."""
-    output:
-        clusters = f"{VNTR_DIR}/clusters.tsv",
-        scored   = f"{VNTR_DIR}/anchors_scored.tsv",
-        baseline = f"{VNTR_DIR}/baseline.tsv",
-        inst     = f"{VNTR_DIR}/instances.npz",
-        summary  = f"{VNTR_DIR}/summary.json",
-    input:
-        jsonl        = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/raw/anchors.jsonl",
-        meta_json    = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/raw/anchors.meta.json",
-        reads        = lambda w: reads_fasta(w.chrom),
-        walk         = f"{VGCALL}/db/vntr/chm13_{{chrom}}_walk.txt",
-        node_lengths = f"{VGCALL}/db/vntr/{{chrom}}_node_lengths.tsv",
-    params:
-        outdir = lambda w, output: os.path.dirname(output.clusters),
-        sd     = V.get("scripts", ""),
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/vntr_detect.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/vntr_detect.tsv",
-    threads: V.get("threads", 48)
-    resources:
-        mem_mb = 96000, runtime = 180, slurm_partition = PART["medium"],
-    shell:
-        "( python3 {params.sd}/01_journeys_edges.py --anchors-jsonl {input.jsonl} "
-        "--anchors-meta-json {input.meta_json} --out-dir {params.outdir} && "
-        "python3 {params.sd}/02_self_match.py --in-dir {params.outdir} --reads-fasta {input.reads} "
-        "--threads {threads} && "
-        "VNTR_STRATA_DIR=" + V.get("strata_dir", "") + " "
-        "python3 {params.sd}/03_score_cluster.py --in-dir {params.outdir} --walk {input.walk} "
-        "--node-lengths {input.node_lengths} --chrom {wildcards.chrom} ) > {log} 2>&1"
-
-
-rule vntr_droplist:
-    """Stage 7: the drop list for one mode, from the long VNTR clusters (read or CHM13 span
-    >= vntr_pruning.min_span). interior = every member anchor (flank anchors are never members);
-    interiorH<n> = interior, plus the members of long self-match-only clusters with >= n het sites
-    per kb of CHM13 span (where vg-call's het sites follow panel paths, not HG002);
-    interiorH<n>A<s> = interiorH<n>, plus every anchor inside a long tandem-repeat array (vntr_pruning.array_bed,
-    outside vntr_pruning.censat_bed) holding a cluster with stutter >= s (copy-number-variable arrays the
-    assembly collapses);
-    a trailing S<n> (e.g. interiorH10A20S0) counts a VNTR cluster as long from n bp instead of
-    vntr_pruning.min_span (S0: every VNTR cluster), leaving the H rule's min_span as it is;
-    a trailing X<d> (e.g. interiorH10A20S0X50) adds the anchors inside scattered-length windows (reads agree on a
-    length change of >= d bp but each puts it in a different anchor edge, so shasta2's per-edge consensus loses it);
-    a final D<d> leaves the anchor list as it is and adds rule vntr_readdrop (lone-outlier read pins);
-    P<n> = members misplaced in >= n% of their evaluated read instances."""
-    output:
-        drop    = f"{VNTR_DIR}/drop_{{vmode}}.txt",
-        summary = f"{VNTR_DIR}/prune_{{vmode}}/prune_summary.json",
-    input:
-        clusters = rules.vntr_detect.output.clusters,
-        scored   = rules.vntr_detect.output.scored,
-        baseline = rules.vntr_detect.output.baseline,
-        inst     = rules.vntr_detect.output.inst,
-    wildcard_constraints:
-        vmode = r"interior(H\d+)?(A\d+)?(S\d+)?(X[GS]?\d+)?(D\d+)?|P\d+",
-    params:
-        indir  = lambda w, input: os.path.dirname(input.clusters),
-        outdir = lambda w, output: os.path.dirname(output.summary),
-        rate   = lambda w: 0.25 if w.vmode.startswith("interior") else int(w.vmode[1:]) / 100,
-        tag    = lambda w: "L1" if w.vmode.startswith("interior") else w.vmode,
-        pick   = lambda w: "interior" if w.vmode.startswith("interior") else w.vmode,
-        # stage 7's extra options (the name is historical; an existing mode's value is unchanged)
-        smhet  = lambda w: stage7_extra(w.vmode),
-        sd     = V.get("scripts", ""),
-        span   = V.get("min_span", 1000),
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/vntr_droplist_{{vmode}}.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/vntr_droplist_{{vmode}}.tsv",
-    resources:
-        mem_mb = 32000, runtime = 60, slurm_partition = PART["medium"],
-    shell:
-        "python3 {params.sd}/07_prune_candidates.py --in-dir {params.indir} --out-dir {params.outdir} "
-        "--min-span {params.span} --drop-rate {params.rate} --tag {params.tag} {params.smhet} > {log} 2>&1 && "
-        "cp {params.outdir}/drop_{params.pick}.txt {output.drop} && "
-        "cp {params.outdir}/prune_summary_{params.tag}.json {output.summary}"
-
-
-rule vntr_readdrop:
-    """Stage 11, for a VNTR mode ending D<d> (e.g. interiorH10A20S0X50D100): a read that is alone (fewer than 3
-    reads agreeing) in a length change of >= d bp on an edge loses its pins from two before to two after it, and a
-    read with 2 such edges within 20 kb is dropped from every anchor -- one odd read in a long edge is what shasta2's
-    long-edge consensus copies into the contig (chr12 MAT 118.04 Mb +206, chr6 PAT 101.06 Mb +564 in run15).
-    prune_raw applies the lists after the anchor drop list. ~30 s, 4 GB on chr6."""
-    output:
-        pins    = f"{VNTR_DIR}/readdrop_{{vmode}}/drop_pins.tsv",
-        reads   = f"{VNTR_DIR}/readdrop_{{vmode}}/drop_reads.txt",
-        summary = f"{VNTR_DIR}/readdrop_{{vmode}}/summary.json",
-    input:
-        scored = rules.vntr_detect.output.scored,
-        inst   = rules.vntr_detect.output.inst,
-    wildcard_constraints:
-        vmode = r"interior(H\d+)?(A\d+)?(S\d+)?(X[GS]?\d+)?D\d+",
-    params:
-        indir  = lambda w, input: os.path.dirname(input.scored),
-        outdir = lambda w, output: os.path.dirname(output.pins),
-        delta  = lambda w: re.search(r"D(\d+)$", w.vmode).group(1),
-        censat = V.get("censat_bed", ""),
-        sd     = V.get("scripts", ""),
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/vntr_readdrop_{{vmode}}.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/vntr_readdrop_{{vmode}}.tsv",
-    resources:
-        mem_mb = 16000, runtime = 30, slurm_partition = PART["medium"],
-    shell:
-        "python3 {params.sd}/11_lone_outlier_reads.py --in-dir {params.indir} --out-dir {params.outdir} "
-        "--censat-bed {params.censat} --chrom {wildcards.chrom} --min-delta {params.delta} > {log} 2>&1"
-
-
-def readdrop_inputs(w):
-    """A set pruned with a VNTR mode ending D<d> also reads rule vntr_readdrop's pin and read lists."""
-    m = None if ANCHOR_SETS[w.aset].get("drop_anchors") else vntr_mode(w.aset)
-    if not m or not re.search(r"D\d+$", m):
-        return {}
-    d = f"{RESULTS}/{w.chrom}/{w.aset}/vntr/readdrop_{m}"
-    return {"drop_pins": f"{d}/drop_pins.tsv", "drop_reads": f"{d}/drop_reads.txt"}
-
-
-rule prune_raw:
-    """Remove the set's drop list (explicit `drop_anchors:`, or the vntr_droplist output for a
-    `vntr_prune:` set) from the raw triple. Only runs for pruned sets.
-
-    Refuses a drop list containing names absent from this raw set, so a list built from a different
-    anchor set cannot silently prune nothing.
-    """
-    output:
-        jsonl       = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/pruned/anchors.jsonl",
-        anchor_meta = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/pruned/anchors.anchor_meta.tsv",
-        meta_json   = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/pruned/anchors.meta.json",
-    input:
-        unpack(readdrop_inputs),
-        jsonl       = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/raw/anchors.jsonl",
-        anchor_meta = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/raw/anchors.anchor_meta.tsv",
-        meta_json   = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/raw/anchors.meta.json",
-        drop        = lambda w: (ANCHOR_SETS[w.aset].get("drop_anchors")
-                                 or f"{RESULTS}/{w.chrom}/{w.aset}/vntr/drop_{vntr_mode(w.aset)}.txt"),
-    params:
-        in_prefix  = lambda w, input: input.jsonl[: -len(".jsonl")],
-        out_prefix = lambda w, output: output.jsonl[: -len(".jsonl")],
-        readdrop   = lambda w, input: (f" --drop-pins {input.drop_pins} --drop-reads {input.drop_reads}"
-                                       if "drop_pins" in input.keys() else ""),
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/prune_raw.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/prune_raw.tsv",
-    resources:
-        mem_mb = 64000, runtime = 60, slurm_partition = PART["medium"],
-    shell:
-        "python3 {S[prune_anchors]} --in-prefix {params.in_prefix} --drop-list {input.drop} "
-        "--out-prefix {params.out_prefix}{params.readdrop} > {log} 2>&1"
-
-
-# =====================================================================================
-# 1. quality filter (gqn / reliability)
-# =====================================================================================
-def qual_command(w, input, output):
-    """Keep the anchors whose site has gqn >= the qual's gqn and reliability >= its rel
-    (scripts/anchor_json/filter_anchors_json_by_meta.py); `none` drops that threshold, and `none` for both passes
-    the anchors through as symlinks.
-
-    Returns the command WITHOUT its log redirect (params functions cannot see `log`).
-    """
-    q = QUAL_BY_TAG[w.qual]
-    gqn, rel = str(q["gqn"]).lower(), str(q["rel"]).lower()
-    combine = str(q.get("combine", "and")).lower()
-    if combine not in ("and", "or"):
-        raise ValueError(f"qual {w.qual}: combine must be 'and' or 'or', not {q['combine']!r}")
-    if q.get("long_step_rescue") and q.get("sv_rescue"):
-        raise ValueError(f"qual {w.qual}: give sv_rescue or long_step_rescue, not both")
-    out_prefix = os.path.splitext(output.jsonl)[0]
-    rm = f"rm -f {output.jsonl} {output.anchor_meta} {output.meta_json}"   # filters refuse to overwrite
-
-    if gqn == "none" and rel == "none":
-        # No thresholds at all -> pass through. readlink -f so we point at the real source file
-        # rather than making a symlink to the previous stage's symlink.
-        return (f"mkdir -p $(dirname {output.jsonl}) && {rm} && "
-                f"ln -sf $(readlink -f {input.jsonl}) {output.jsonl} && "
-                f"ln -sf $(readlink -f {input.anchor_meta}) {output.anchor_meta} && "
-                f"ln -sf $(readlink -f {input.meta_json}) {output.meta_json}")
-
-    mins = []
-    if gqn != "none":
-        mins.append(f"--min gqn={q['gqn']}")
-    if rel != "none":
-        mins.append(f"--min reliability={q['rel']}")
-    # keep_fill: vg-call v10 fill anchors (points every ~1 kb in unbranched stretches, e.g. centromeric arrays) have
-    # no site quality (gqn, reliability '.'), so --missing fail would drop every one; keep them all here (the mac
-    # filter still applies) while site anchors are thresholded exactly as without it.
-    return (f"{rm} && python3 {S['filter_by_meta']} --in-json {input.jsonl} "
-            f"--out-prefix {out_prefix} {' '.join(mins)} --missing fail"
-            + (" --combine or" if combine == "or" else "")
-            + (" --always-keep snarl=fill" if q.get("keep_fill") else ""))
-
-
-rule filter_quality:
-    output:
-        jsonl       = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/qual.jsonl",
-        anchor_meta = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/qual.anchor_meta.tsv",
-        meta_json   = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/qual.meta.json",
-    input:
-        unpack(src_triple),
-    params:
-        cmd = qual_command,
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/filter_quality_{{qual}}.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/filter_quality_{{qual}}.tsv",
-    resources:
-        mem_mb = 120000, runtime = 240, slurm_partition = PART["medium"],
-    shell:
-        "( {params.cmd} ) > {log} 2>&1"
-
-
-# =====================================================================================
-# 2. coverage filter (mac) + shasta2 conversion
-# =====================================================================================
-def sv_rescue_inputs(w):
-    """A qual with `sv_rescue:` also reads the triple the filters started from and the anchor set's VCF; one with
-    `long_step_rescue:` reads that triple and the set's VNTR placement (vntr/anchors_scored.tsv, so the set must be
-    VNTR-pruned) for its cenSat exclusion."""
-    q = QUAL_BY_TAG[w.qual]
-    if not (q.get("sv_rescue") or q.get("long_step_rescue")):
-        return {}
-    t = src_triple(w)
-    src = {"src_jsonl": t["jsonl"], "src_meta": t["anchor_meta"]}
-    if q.get("long_step_rescue"):
-        if not vntr_mode(w.aset):
-            raise ValueError(f"anchor set {w.aset}: long_step_rescue needs a VNTR-pruned set (it reads vntr/anchors_scored.tsv)")
-        return {**src, "scored": f"{RESULTS}/{w.chrom}/{w.aset}/vntr/anchors_scored.tsv"}
-    vcf = aset_vcf(w.aset, w.chrom)
-    if not vcf:
-        raise ValueError(f"anchor set {w.aset}: sv_rescue needs its vg-call VCF (anchor_sets.<set>.vcf for a raw_tsv set)")
-    return {**src, "vcf": vcf}
-
-
-def cov_policy_inputs(w):
-    """A coverage-policy stage (mac<tag>, tag in COV_POLICIES) also reads the policy's keep-list for this chromosome
-    (<keep_list>.gz when the plain file does not exist). Nothing for an integer mac, whose inputs are unchanged."""
-    pol = COV_POLICIES.get(w.mac)
-    if not pol:
-        return {}
-    path = pol["keep_list"].replace("{chrom}", w.chrom)
-    return {"keep_list": path + ".gz" if not os.path.exists(path) and os.path.exists(path + ".gz") else path}
-
-
-def coverage_command(w, input, output):
-    """The mac filter; for a coverage policy (mac<tag>, COV_POLICIES) scripts/filter_anchors_json_by_keep_list.py
-    instead: exactly the anchors named in the policy's keep-list, no minimum, none of the rescues below;
-    for a qual with `long_step_rescue: {min_step}`, followed by scripts/rescue_long_step_anchors.py
-    (dropped homozygous anchors with >= mac reads put back inside anchor steps > min_step, outside cenSat +/- 30 kb; the
-    mac-only triple is kept as mac.before_long_step_rescue.*, its JSON removed); for a qual with
-    `sv_rescue: {min_len, min_reads}`, followed by scripts/rescue_sv_anchors.py,
-    which adds back the het SV sites' anchors (alleles differing by >= min_len bp, >= min_reads reads, reliability
-    >= the qual's rel) that the quality and coverage filters dropped. The mac-only triple is kept as
-    mac.before_sv_rescue.{anchor_meta.tsv,meta.json} (its JSON is removed)."""
-    prefix = os.path.splitext(output.jsonl)[0]
-    # filter_anchors_json_by_coverage.py refuses to overwrite an existing output, and
-    # Snakemake does not clear outputs before a rerun -- so clear them here.
-    rm = f"rm -f {output.jsonl} {output.anchor_meta} {output.meta_json}"
-    svr = QUAL_BY_TAG[w.qual].get("sv_rescue")
-    lsr = QUAL_BY_TAG[w.qual].get("long_step_rescue")
-    cmc = QUAL_BY_TAG[w.qual].get("cen_min_cov")
-    if w.mac in COV_POLICIES:
-        # coverage policy (2026-11-20, cov_select): the keep-list alone decides, so a list of the names with
-        # n_reads >= 10 gives a JSON and anchor_meta byte-identical to mac10's (checked on run35 chr20,
-        # cov_select/pipeline_test/LOG.md).
-        if svr or lsr or cmc:
-            raise ValueError(f"qual {w.qual}: a coverage policy (mac{w.mac}) does not combine with sv_rescue, "
-                             f"long_step_rescue or cen_min_cov")
-        return (f"{rm} && python3 -I scripts/filter_anchors_json_by_keep_list.py --in-json {input.jsonl} "
-                f"--out-prefix {prefix} --keep-list {input.keep_list}")
-    if cmc:
-        # cen_min_cov: {min: M, nodes: <node list>} (2026-11-19, opt_chr20): anchors on the listed nodes (the chr20
-        # centromere's parent-specific nodes, opt_chr20/resources/cen_nodes.py) need >= M reads, all others >= mac.
-        # With M = mac the output is byte-identical to the plain filter (checked on run33 preset S0 mac10).
-        if svr or lsr:
-            raise ValueError(f"qual {w.qual}: cen_min_cov does not combine with sv_rescue or long_step_rescue")
-        return (f"{rm} && python3 scripts/filter_anchors_json_by_coverage_nodes.py --in-json {input.jsonl} "
-                f"--out-prefix {prefix} --min-coverage {w.mac} --nodes {cmc['nodes']} "
-                f"--nodes-min-coverage {int(cmc['min'])}")
-    if lsr:
-        lsr = lsr if isinstance(lsr, dict) else {}
-        tmp = prefix + ".before_long_step_rescue"
-        return (f"{rm} {tmp}.jsonl {tmp}.anchor_meta.tsv {tmp}.meta.json && "
-                f"python3 {S['filter_by_cov']} --in-json {input.jsonl} --out-prefix {tmp} --min-coverage {w.mac} && "
-                f"python3 scripts/rescue_long_step_anchors.py --source {os.path.splitext(input.src_jsonl)[0]} --kept {tmp} "
-                f"--out-prefix {prefix} --min-step {int(lsr.get('min_step', 5000))} --min-reads {w.mac} "
-                f"--anchors-scored {input.scored} --censat-bed {V['censat_bed']} --chrom {w.chrom} && "
-                f"rm -f {tmp}.jsonl")
-    if not svr:
-        return f"{rm} && python3 {S['filter_by_cov']} --in-json {input.jsonl} --out-prefix {prefix} --min-coverage {w.mac}"
-    svr = svr if isinstance(svr, dict) else {}
-    rel = str(QUAL_BY_TAG[w.qual]["rel"]).lower()
-    tmp = prefix + ".before_sv_rescue"
-    return (f"{rm} {tmp}.jsonl {tmp}.anchor_meta.tsv {tmp}.meta.json && "
-            f"python3 {S['filter_by_cov']} --in-json {input.jsonl} --out-prefix {tmp} --min-coverage {w.mac} && "
-            f"python3 scripts/rescue_sv_anchors.py --source {os.path.splitext(input.src_jsonl)[0]} --kept {tmp} "
-            f"--vcf {input.vcf} --out-prefix {prefix} --min-len {int(svr.get('min_len', 50))} "
-            f"--min-reads {int(svr.get('min_reads', 3))} --min-reliability {0 if rel == 'none' else rel} && "
-            f"rm -f {tmp}.jsonl")
-
-
-rule filter_coverage:
-    output:
-        jsonl       = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/mac.jsonl",
-        anchor_meta = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/mac.anchor_meta.tsv",
-        meta_json   = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/mac.meta.json",
-    input:
-        unpack(sv_rescue_inputs),
-        unpack(cov_policy_inputs),
-        jsonl = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/qual.jsonl",
-        meta  = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/qual.anchor_meta.tsv",
-    params:
-        cmd = coverage_command,
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/filter_coverage_{{qual}}_mac{{mac}}.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/filter_coverage_{{qual}}_mac{{mac}}.tsv",
-    resources:
-        mem_mb = 120000, runtime = 240, slurm_partition = PART["medium"],
-    shell:
-        "( {params.cmd} ) > {log} 2>&1"
-
-
-rule pull_container:
-    """Pull the shasta2 container from its registry into this run's own SIF, once.
-
-    --disable-cache: the image comes from quay.io itself, never from a cached copy, so a tag that
-    has been re-pushed is what the run uses. Every convert_to_shasta2 job of the run then runs this
-    one file, rather than each converting the docker:// image itself. Changing shasta2_container
-    re-pulls.
-    """
-    output:
-        f"{RESULTS}/shasta2.sif",
-    params:
-        image = config["shasta2_container"],
-    log:
-        f"{LOGS}/pull_container.log",
-    benchmark:
-        f"{BENCH}/pull_container.tsv",
-    resources:
-        mem_mb = 8000, runtime = 120, slurm_partition = PART["medium"],
-    shell:
-        "SINGULARITY_TMPDIR=${{TMPDIR:-{TMP_FALLBACK}}} "
-        "singularity pull --disable-cache --force {output} {params.image} > {log} 2>&1"
-
-
-rule convert_to_shasta2:
-    output:
-        data  = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/shasta2_anchors.data",
-        names = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/shasta2_anchors-Names.data",
-    input:
-        jsonl  = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/mac.jsonl",
-        sif    = f"{RESULTS}/shasta2.sif",
-    params:
-        prefix = lambda w, output: output.data[: -len(".data")],
-        reads  = lambda w: reads_fasta(w.chrom),
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/convert_{{qual}}_mac{{mac}}.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/convert_{{qual}}_mac{{mac}}.tsv",
-    resources:
-        mem_mb = 120000, runtime = 240, slurm_partition = PART["medium"],
-    shell:
-        "singularity exec " + SING_BINDS + " {input.sif} "
-        "python3 /workspace/test_shasta2.py convert "
-        "--anchors-json $(readlink -f {input.jsonl}) "
-        "--reads-fasta {params.reads} "
-        "--output-name $(readlink -f $(dirname {params.prefix}))/$(basename {params.prefix}) "
-        "> {log} 2>&1"
-
-
-rule anchors_from_json:
-    """name,i+,i- per JSON array index -- shasta2's AnchorId convention (index i -> i+/i-).
-
-    shasta2 numbers the anchors by their place in the JSON, so this table turns the anchor ids in
-    ShastaRun's files (AssemblyDetails-Final.csv, the GFAs) back into anchor names. The container's
-    convert step does not write it.
-    """
-    output:
-        f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/AnchorsFromJson.csv",
-    input:
-        jsonl = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/mac.jsonl",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/anchors_from_json_{{qual}}_mac{{mac}}.tsv",
-    resources:
-        mem_mb = 120000, runtime = 120, slurm_partition = PART["medium"],
-    shell:
-        """python3 -c '
-import json, sys
-src, dst = sys.argv[1], sys.argv[2]
-with open(src) as fh:
-    data = json.load(fh)
-with open(dst, "w") as out:
-    for i, rec in enumerate(data):
-        name = rec[0] if isinstance(rec, (list, tuple)) else rec
-        out.write(f"{{name}},{{i}}+,{{i}}-\\n")
-print(f"wrote {{len(data)}} rows")
-' {input.jsonl} {output}"""
-
-
-# =====================================================================================
-# 3. shasta2 assembly
-# =====================================================================================
-rule shasta2_assembly:
-    output:
-        fasta   = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/Assembly-Final.fasta",
-        details = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/AssemblyDetails-Final.csv",
-    input:
-        data  = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/shasta2_anchors.data",
-        names = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/shasta2_anchors-Names.data",
-    params:
-        anchors    = lambda w, input: input.data[: -len(".data")],
-        extra      = lambda w: shasta_args(SHASTA_BY_NAME[w.shasta]),
-        bin        = lambda w: shasta_bin(SHASTA_BY_NAME[w.shasta]),
-        outdir     = lambda w, output: os.path.dirname(os.path.dirname(output.fasta)),
-        scratch_id = lambda w: f"{w.chrom}_{w.aset}_{w.qual}_mac{w.mac}_{w.shasta}",
-        reads      = lambda w: reads_fasta(w.chrom),
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/shasta2_{{qual}}_mac{{mac}}_{{shasta}}.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/shasta2_{{qual}}_mac{{mac}}_{{shasta}}.tsv",
-    threads: 16
-    resources:
-        mem_mb = 400000, runtime = 720, slurm_partition = PART["long"],
-    shell:
-        # shasta2 mmaps its binary data and mmap on ceph gives SIGBUS, so the run happens on the
-        # compute node's LOCAL disk and is copied back. Same pattern as every manual run here.
-        # --write-intermediate-assembly-stages takes a level from shasta2 970dcea on, and the bare
-        # flag no longer parses there; level 1 writes stages A and B, as the bare flag did, and
-        # c109c2d reads =1 as on.
-        r"""
-        set -uo pipefail
-        asm_dir="{params.outdir}/ShastaRun"
-        rm -rf "$asm_dir"
-        local_run="${{TMPDIR:-{TMP_FALLBACK}}}/shasta2_{params.scratch_id}_${{SLURM_JOB_ID:-$$}}"
-        rm -rf "$local_run"; trap 'rm -rf "$local_run"' EXIT
-        mkdir -p "$local_run"
-
-        status=0
-        {params.bin} --input {params.reads} --config {config[shasta2_conf]} \
-            --threads {threads} \
-            --external-anchors-name $(readlink -f {params.anchors}) \
-            --k 0 --min-read-length 0 --write-assembly-details \
-            {params.extra} \
-            --memory-mode filesystem --memory-backing disk --keep-binary-data \
-            --write-intermediate-assembly-stages=1 \
-            --output "$local_run/ShastaRun" > {log} 2>&1 || status=$?
-
-        if [ ! -d "$local_run/ShastaRun" ]; then
-            echo "FATAL: shasta2 left no ShastaRun to copy back (exit $status)" >> {log}; exit 1
+        {HOST} > {log}
+        tmp=$(mkdir -p {TMP} && mktemp -d {TMP}/pga_vg_call.XXXXXX); trap 'rm -rf "$tmp"' EXIT
+        export TMPDIR="$tmp"
+        {params.vg} version | sed -n 1p >> {log}
+        if [ -n "{params.hifiasm}" ]; then
+            # vg call runs the hifiasm it finds on PATH.
+            mkdir "$tmp/bin"; ln -s {params.hifiasm} "$tmp/bin/hifiasm"; export PATH="$tmp/bin:$PATH"
+            echo "hifiasm: {params.hifiasm}, version $(hifiasm --version 2>&1 | sed -n 1p)" >> {log}
         fi
-        mkdir -p "$asm_dir"
-        cp -a "$local_run/ShastaRun/." "$asm_dir/" || {{ echo "FATAL: copy-back" >> {log}; exit 1; }}
-        [ -s "{output.fasta}" ] || {{ echo "FATAL: no Assembly-Final.fasta" >> {log}; exit 1; }}
-        printf '%s\n' "{params.extra}" > "{params.outdir}/params.txt"
-        exit $status
+        # Earlier outputs, which may be links to files made elsewhere: vg call would write through them.
+        rm -f {params.old}
+        gaf={input.gaf}
+        if [ {params.copy_gaf} = 1 ]; then
+            cp {input.gaf} "$tmp/reads.gaf.gz"; cp {input.tbi} "$tmp/reads.gaf.gz.tbi"; gaf="$tmp/reads.gaf.gz"
+        fi
+        {params.vg} call {input.gbz} {params.on} -s {SAMPLE} -t {threads} --progress --read-likelihood \
+            --gaf-reads "$gaf" --gaf-index "$gaf.tbi" {params.args} {params.outputs} > "$tmp/calls.vcf" 2>> {log}
+        # vg call writes the contigs out of order.
+        {T[bcftools]} sort -m 8G -T "$tmp/sort.XXXXXX" -Oz -o {output.vcf} "$tmp/calls.vcf" >> {log} 2>&1
+        {T[tabix]} -p vcf {output.vcf}
+        for f in {params.compress}; do {T[bgzip]} -f -@ {threads} "$f"; done
+        {RECORD} {params.settings:q} > {output.settings}
         """
 
 
-# =====================================================================================
-# 4. pseudo-assembly graph, anchor funnel
-# =====================================================================================
-# With --create-pseudo-assembly in a parameter set (pseudo_points), shasta2 also writes ShastaRun/Assembly-Pseudo.fasta
-# and Assembly-Pseudo.gfa beside the final assembly. They are not outputs of shasta2_assembly, because only some
-# parameter sets write them: the rule below depends on Assembly-Final.fasta, which the same run writes, and checks
-# that the pseudo files are there.
-rule pseudo_nosequence_gfa:
-    """The pseudo-assembly's graph without sequences, small enough to open in Bandage, like shasta2's own
-    Assembly-Final-NoSequence.gfa. Segment lengths come from Assembly-Pseudo.fasta, since shasta2 writes only
-    an estimated LN:i: for the long pseudo-contigs."""
+rule assembly:
+    """The assembly: the two called haplotypes as FASTA, read from the graph vg call writes (--graph-out), where they
+    are the paths of sample <sample>.vgcall. The graph's other walks are dropped first, vg gbwt turns the rest into
+    a GBZ, and vg paths spells the paths. Each haplotype of a chromosome comes in one or more pieces, named
+    <sample>_vgcall_hap<1|2>_<chromosome>_ps<phase block>, without the '#' and '.' some tools split names on.
+    assembly.by_chrom/ holds the same sequences, one file per chromosome. The graph is not a declared output of
+    vg_call (calls choose their outputs), so this step waits on the call's VCF, which is made last."""
     output:
-        f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/Assembly-Pseudo-NoSequence.gfa",
-    input:
-        final = f"{RESULTS}/{{chrom}}/{{aset}}/asm/{{qual}}/mac{{mac}}/{{shasta}}/ShastaRun/Assembly-Final.fasta",
-        script = "scripts/gfa_to_nosequence.py",
+        fa = CDIR + "/assembly.fa",
+        fai = CDIR + "/assembly.fa.fai",
+        by_chrom = directory(CDIR + "/assembly.by_chrom"),
+        summary = CDIR + "/assembly.summary.tsv",
+    input: CDIR + "/calls.vcf.gz"
     params:
-        gfa   = lambda w, input: os.path.join(os.path.dirname(input.final), "Assembly-Pseudo.gfa"),
-        fasta = lambda w, input: os.path.join(os.path.dirname(input.final), "Assembly-Pseudo.fasta"),
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/pseudo_nosequence_{{qual}}_mac{{mac}}_{{shasta}}.log",
-    resources:
-        mem_mb = 1000, runtime = 10, slurm_partition = PART["short"],
+        vg = lambda wc: CALLS[wc.call]["binary"],
+        gfa = lambda wc: f"{CDIR.format(call=wc.call)}/{CALLS[wc.call]['outputs']['--graph-out']}",
+    log: CDIR + "/logs/assembly.log"
+    benchmark: CDIR + "/logs/assembly.benchmark.tsv"
+    threads: THREADS["assembly"]
+    resources: **SLURM["assembly"]
     shell:
-        "if [ ! -s {params.gfa} ] || [ ! -s {params.fasta} ]; then "
-        "echo 'FATAL: no {params.gfa} or {params.fasta} (does this shasta2 parameter set have --create-pseudo-assembly?)' > {log}; "
-        "exit 1; fi; "
-        "python3 {input.script} {params.gfa} {output} {params.fasta} > {log} 2>&1"
+        r"""
+        set -o pipefail
+        {HOST} > {log}
+        tmp=$(mkdir -p {TMP} && mktemp -d {TMP}/pga_assembly.XXXXXX); trap 'rm -rf "$tmp"' EXIT
+        zcat -f {params.gfa} | awk -F'\t' '$1 != "W" || $2 == "{SAMPLE}.vgcall"' > "$tmp/called.gfa"
+        {params.vg} gbwt -p -G "$tmp/called.gfa" --max-node 0 --gbz-format --num-jobs 4 -g "$tmp/called.gbz" >> {log} 2>&1
+        rm -rf {output.by_chrom}; mkdir -p {output.by_chrom}
+        {params.vg} paths -x "$tmp/called.gbz" -F -S {SAMPLE}.vgcall 2>> {log} | awk -v dir={output.by_chrom} '
+            /^>/ {{ split(substr($0, 2), p, "#"); gsub(/\./, "_", p[1])
+                   $0 = ">" p[1] "_hap" p[2] "_" p[3] (p[4] == "" ? "" : "_ps" p[4]); out = dir "/" p[3] ".fa" }}
+            {{ print; print > out }}' > {output.fa}
+        {T[samtools]} faidx {output.fa}
+        printf 'chromosome\tpieces\thap1_bp\thap2_bp\n' > {output.summary}
+        for f in $(ls {output.by_chrom}/*.fa | sort -V); do
+            {T[samtools]} faidx "$f"
+            awk -v OFS='\t' -v c="$(basename "$f" .fa)" '
+                {{ match($1, /_hap[0-9]+_/); bp[substr($1, RSTART + 4, RLENGTH - 5)] += $2 }}
+                END {{ print c, NR, bp[1] + 0, bp[2] + 0 }}' "$f.fai" >> {output.summary}
+        done
+        """
 
 
-rule anchor_funnel:
-    """hom/het site counts at every filter stage, including how many reach the assembler.
+# ---- optional: benchmark ------------------------------------------------------------------------
 
-    Reported for every configuration by standing request: aggregate anchor counts can look
-    healthy while the het signal that actually drives phasing has been filtered away.
-    """
-    output:
-        f"{RESULTS}/{{chrom}}/{{aset}}/funnel/{{qual}}__mac{{mac}}.tsv",
-    input:
-        merged = lambda w: src_triple(w)["anchor_meta"],
-        qual   = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/qual.anchor_meta.tsv",
-        mac    = f"{RESULTS}/{{chrom}}/{{aset}}/anchors/{{qual}}/mac{{mac}}/mac.anchor_meta.tsv",
-    params:
-        raw = lambda w: raw_tsv(w.aset, w.chrom),
-        # pruned sets report the pruning as its own stage, first, so the funnel shows it
-        pruned = lambda w: (f"--stage 'vntr_pruned={RESULTS}/{w.chrom}/{w.aset}/anchors/pruned/anchors.anchor_meta.tsv'"
-                            if anchor_src(w.aset) == "pruned" else ""),
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/funnel_{{qual}}_mac{{mac}}.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/funnel_{{qual}}_mac{{mac}}.tsv",
-    resources:
-        mem_mb = 64000, runtime = 240, slurm_partition = PART["medium"],
-    shell:
-        # No --run-dir: the in_assembly stage needs AnchorsFromJson.csv beside
-        # ShastaRun/AssemblyDetails-Final.csv, but this funnel is per (qual,mac) and is
-        # shared across shasta2 param sets, so there is no single assembly to point at. Stages
-        # stop at "handed to the assembler", which is what the filter comparison is about.
-        "python3 {S[anchor_funnel]} --label {wildcards.qual}__mac{wildcards.mac} "
-        "--raw-tsv {params.raw} {params.pruned} "
-        "--stage 'anchors={input.merged}' --stage 'qual={input.qual}' "
-        "--stage 'mac{wildcards.mac}={input.mac}' --out {output} > {log} 2>&1"
-
-
-rule funnel_plot:
-    """Anchor counts surviving each filter stage, per anchor set: plot + a readable long TSV.
-
-    The per-config funnel TSV is wide (four numbers per stage on one row), one row per configuration.
-    This reshapes every config for that anchor set into one row per (stage, metric) and plots the
-    progression, which is what you actually read.
-    """
-    output:
-        png  = f"{RESULTS}/{{chrom}}/{{aset}}/funnel/anchor_funnel.png",
-        tidy = f"{RESULTS}/{{chrom}}/{{aset}}/funnel/anchor_funnel.tidy.tsv",
-    input:
-        lambda w: sorted({f"{RESULTS}/{w.chrom}/{w.aset}/funnel/{p['qual']}__mac{p['mac']}.tsv"
-                          for p in all_points() if p["aset"] == w.aset and p["chrom"] == w.chrom}),
-    params:
-        prefix = lambda w, output: output.png[: -len(".png")],
-    log:
-        f"{LOGS}/{{chrom}}/{{aset}}/funnel_plot.log",
-    benchmark:
-        f"{BENCH}/{{chrom}}/{{aset}}/funnel_plot.tsv",
-    resources:
-        mem_mb = 8000, runtime = 60, slurm_partition = PART["medium"],
-    shell:
-        "Rscript scripts/plot_anchor_funnel.R {params.prefix} {input} > {log} 2>&1"
+if config.get("benchmark"):
+    include: "rules/benchmark.smk"
+else:
+    rule benchmark:
+        shell: "echo 'TARGETS=benchmark needs a benchmark section in the config (see config.template.yaml)' >&2; exit 1"

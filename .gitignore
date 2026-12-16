@@ -1,34 +1,14 @@
 # Run outputs
 results/
 logs/
-benchmarks/
 .snakemake/
-analysis/
-hg002-chr20-noclip-anchors/
 
-# Cluster-specific configuration: copy config.template.yaml to config.yaml and fill in your paths.
-# Run overlays, target lists and launchers stay local too, except the examples.
+# Your own settings: copy config.template.yaml to config.yaml. Overlays for single runs go in configs/.
 config.yaml
-configs/*
-!configs/examples/
+configs/
 
 # Backups and caches
 *.bak
 *.bak_*
 __pycache__/
 *.pyc
-
-# Evaluation and analysis scripts we still run from here. They left the assembly workflow on 2026-11-28 and wait
-# for the evaluation workflow; our own runners call alignment_chain.sh by path.
-scripts/alignment_chain.sh
-scripts/annotate_vcf_with_anchor_stats.py
-scripts/filter_vcf_by_anchor_quality.py
-scripts/het_anchor_bed.py
-scripts/lift_vcf_keep_alleles.py
-scripts/vntr_cluster_report.py
-
-# One-off helpers tied to our cluster (not part of the pipeline)
-scripts/thread_sweep.sh
-scripts/thread_sweep_summary.py
-scripts/rescore_existing_runs.sh
-scripts/uncovered_split_all.sh

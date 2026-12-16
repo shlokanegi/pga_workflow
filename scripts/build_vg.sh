@@ -1,55 +1,73 @@
 #!/bin/bash
-# Build vg at one commit of benedictpaten/read-likelihood-genotyping and install it as
-# $DEST/vg_<sha9> (static, so it runs on any node), with vg_<sha9>.info recording its provenance.
+# Build vg at one commit and install it as <builds dir>/vg_<sha9>: a static binary that runs on any node, with
+# vg_<sha9>.info recording what it was built from. The workflow never builds vg itself; it runs the binaries
+# config.yaml names and checks each against its `commit`.
 #
-#   scripts/build_vg.sh             # tip of the branch
-#   scripts/build_vg.sh cd3c49f80   # any commit or ref
+#   scripts/build_vg.sh <commit> [<pull request>]
+#   scripts/build_vg.sh 9dd45124a            # a commit of vg master, or a release tag such as v1.78.0
+#   scripts/build_vg.sh 8c884b1e3 5112       # a commit of vgteam/vg pull request 5112
 #
-# <sha9> matches the g<sha> suffix vg writes into the anchors TSV's #vg-version line.
-# Builds in its own checkout ($SRC), not ~/vg, so that one stays free to read and edit.
+# Give the pull request for a commit that is only in an open pull request: its commits are fetched from
+# vgteam/vg (refs/pull/<n>/head), whichever fork they were pushed from. A full 40-character commit is also fetched
+# by itself, for one that a force-push has taken out of the pull request. The commit is built as given, never the
+# pull request's newest one.
+#
+# VG_BUILDS  where builds go (required)
+# VG_SRC     the checkout to build in [$VG_BUILDS/src]; cloned on first use
+# JOBS       parallel compile jobs [16]
 set -euo pipefail
 
-# Where builds go: $VG_BUILDS, else config.yaml's vg_call.builds (the folder the workflow looks in).
-DEST=${VG_BUILDS:-$(/usr/bin/env python3 -c 'import yaml; print(yaml.safe_load(open("config.yaml"))["vg_call"]["builds"])' 2>/dev/null)}
-[ -n "$DEST" ] || { echo "set VG_BUILDS, or run from the workflow folder with vg_call.builds in config.yaml" >&2; exit 1; }
-SRC=${VG_BUILD_SRC:-$DEST/src}
+[ $# -ge 1 ] || { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
+commit=$1
+pr=${2:-}
+# A commit or a release tag: a branch name could resolve to a stale branch of the checkout.
+[[ $commit =~ ^[0-9a-f]{7,40}$ || $commit =~ ^v[0-9]+\.[0-9]+ ]] ||
+    { echo "give a commit (7 to 40 hex characters) or a release tag such as v1.78.0, not '$commit'" >&2; exit 1; }
+URL=https://github.com/vgteam/vg.git
+[ -n "${VG_BUILDS:-}" ] || { echo "set VG_BUILDS to the folder builds go to" >&2; exit 1; }
+SRC=${VG_SRC:-$VG_BUILDS/src}
 JOBS=${JOBS:-16}
-REMOTE=benedictpaten
-BRANCH=read-likelihood-genotyping
-ref=${1:-$REMOTE/$BRANCH}
 
-mkdir -p "$DEST"
-if [ ! -d "$SRC/.git" ]; then
-    git clone https://github.com/vgteam/vg.git "$SRC"
-    git -C "$SRC" remote add "$REMOTE" https://github.com/benedictpaten/vg.git
-fi
+mkdir -p "$VG_BUILDS"
+[ -d "$SRC/.git" ] || git clone "$URL" "$SRC"
 cd "$SRC"
-git fetch --quiet --tags origin
-git fetch --quiet "$REMOTE"
+git fetch --quiet --tags "$URL" master
+if [ -n "$pr" ]; then git fetch --quiet "$URL" "pull/$pr/head"; fi
+if [[ $commit =~ ^[0-9a-f]{40}$ ]]; then git fetch --quiet "$URL" "$commit" || true; fi
 
-sha=$(git rev-parse --verify "${ref}^{commit}")
-short=${sha:0:9}
-out="$DEST/vg_$short"
+[[ $commit =~ ^v ]] && ref=refs/tags/$commit || ref=$commit
+sha=$(git rev-parse --verify --quiet "${ref}^{commit}") || {
+    echo "commit $commit not found in $SRC${pr:+ after fetching pull request $pr}; give the pull request it is in" >&2
+    exit 1
+}
+out="$VG_BUILDS/vg_${sha:0:9}"
 if [ -x "$out" ]; then
     echo "$out already built"
     exit 0
 fi
 
-# Undo the previous build's sed below, so the submodule update sees a clean sdsl-lite.
+# The binary must be exactly the commit, so the checkout must have no changes of its own.
+if [ -n "$(git status --porcelain --untracked-files=no --ignore-submodules=all)" ]; then
+    echo "$SRC has local changes; remove them (or set VG_SRC to a clean checkout) first" >&2
+    exit 1
+fi
+# Undo the previous build's sed below, so that the submodule update sees a clean sdsl-lite.
 if [ -e deps/sdsl-lite/.git ]; then git -C deps/sdsl-lite checkout --quiet -- CMakeLists.txt; fi
 git checkout --quiet --detach "$sha"
 git submodule sync --quiet --recursive
 git submodule update --init --recursive
 
-# Portable build, as vg's Dockerfile does it: this host is an AMD Opteron, and -march=native here
-# would emit AMD-only instructions (XOP/FMA4/TBM) that crash on the compute nodes' CPUs.
+# Include and library paths from the environment can put older copies of vg's own dependencies ahead of the
+# ones in the checkout, and the static link then fails.
+unset CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH
+# A portable build, as vg's Dockerfile makes it: -march=native would tie the binary to the build host's CPU.
 sed -i s/march=native/march=nehalem/ deps/sdsl-lite/CMakeLists.txt
 export CFLAGS="-march=nehalem"
-PORTABLE="-march=nehalem -Wno-cast-user-defined"
-CXXFLAGS="$PORTABLE" nice -n 10 make -j"$JOBS" deps
-# src/linkage_model.hpp uses std::unordered_map without including it, which GCC 15 rejects.
-# Force-including the header leaves the source exactly as committed; harmless once it is fixed.
-export CXXFLAGS="$PORTABLE -include unordered_map"
+export CXXFLAGS="-march=nehalem -Wno-cast-user-defined"
+nice -n 10 make -j"$JOBS" deps
+# Some vg commits use std::unordered_map without including it, which GCC 15 rejects. Force-including the
+# header leaves the source as committed.
+export CXXFLAGS="$CXXFLAGS -include unordered_map"
 nice -n 10 make -j"$JOBS" static
 strip -d bin/vg
 
@@ -58,9 +76,8 @@ mv "$out.partial" "$out"
 {
     printf 'commit\t%s\n' "$sha"
     git log -1 --format=$'committed\t%cI%nsubject\t%s' "$sha"
-    printf 'requested\t%s\n' "$ref"
-    printf 'describe\t%s\n' "$(git describe --always --tags)"
-    printf 'vg_version\t%s\n' "$("$out" version | head -1)"
+    printf 'pull_request\t%s\n' "${pr:-none}"
+    printf 'vg_version\t%s\n' "$("$out" version | sed -n 1p)"
     printf 'cxxflags\t%s\n' "$CXXFLAGS"
     printf 'built\t%s on %s\n' "$(date -Iseconds)" "$(hostname)"
 } > "$out.info"

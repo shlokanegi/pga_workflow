@@ -1,303 +1,95 @@
-# PGA workflow in detail
+# PGA workflow: details
 
-This page explains what each step does and why it is there, for anyone running, changing or reviewing the
-workflow. The [README](../README.md) covers setup; [CHANGELOG.md](../CHANGELOG.md) has the exact tool versions.
+## Steps
 
-- [Inputs made beforehand](#inputs-made-beforehand)
-- [vg call](#vg-call)
-- [Pin offsets](#pin-offsets)
-- [Splitting the call per chromosome](#splitting-the-call-per-chromosome)
-- [Reads per chromosome](#reads-per-chromosome)
-- [Anchors TSV to JSON](#anchors-tsv-to-json)
-- [VNTR pruning](#vntr-pruning)
-- [Quality filter](#quality-filter)
-- [Coverage filter](#coverage-filter)
-- [shasta2](#shasta2)
-- [Anchor funnel](#anchor-funnel)
-- [How the sweep shares work](#how-the-sweep-shares-work)
-- [Resources](#resources)
-- [Working on the workflow](#working-on-the-workflow)
-- [Known limitations](#known-limitations)
-- [Evaluation](#evaluation)
+Times and memory are from HG002 (about 40x ONT reads) on the unclipped HPRC graph (464 haplotypes), on AMD EPYC
+nodes. The rules ask for about 30% more memory than was used.
 
-## Inputs made beforehand
-
-The workflow starts from a haplotype-sampled graph and the reads aligned to it. For PGA cov 10 these were made as
-follows (vg versions in [CHANGELOG.md](../CHANGELOG.md)).
-
-1. **Panel graph.** An unclipped HPRC Minigraph-Cactus graph on CHM13 (`hprc-oct9-mc-chm13-pgrealign-noclip`), with
-   HG002's haplotypes removed so the sample is not in its own panel: 232 samples, 462 haplotypes.
-2. **Haplotype index.** `vg haplotypes` index (`.hapl`) with `--kmer-length 29 --window-length 11
-   --subchain-kmers`, built from the graph's r-index and its top-level distance index. On an unclipped graph the
-   distance index needs `-P CHM13`; without it the index build stops with "top-level chain ... is a loop".
-3. **Sampling.** `vg haplotypes --preset model --num-haplotypes 32 --include-reference --set-reference CHM13
-   --ignore-homopolymers 8`, counting the 29-mers of the sample's own ONT reads (a KFF file), so one read set is used
-   throughout. The model preset first picks the pair of panel haplotypes that best explains the k-mer counts along
-   each chromosome, then adds haplotypes greedily in subchains of about 10 kb.
-4. **Alignment.** The sampled graph without the CHM13 paths (`vg gbwt -R CHM13`), so reads are not drawn to the
-   reference; `vg autoindex --workflow lr-giraffe`; `vg giraffe --parameter-preset r10`; the GAF sorted, bgzipped and
-   indexed with `tabix -p gaf`. Removing the reference keeps every other node ID, so vg call reads these alignments
-   against the sampled graph **with** the CHM13 paths, which name the chromosomes.
-5. **Reads.** All reads as one FASTA (`vg_call.full_reads_fasta`), named as in the GAF.
-
-## vg call
-
-`vg call --read-likelihood` genotypes every snarl of the graph from the likelihood of the reads under each genotype.
-With `--anchors-out` it also writes anchors: the reads at each genotyped snarl's boundaries, grouped by the called
-allele they fit, plus **fill anchors**, points every 1 kb along unbranched stretches. Each anchor lists, per read,
-the read, its strand and the offset of the pin.
-
-PGA cov 10 calls the whole genome once:
-
-```
-vg call <sampled graph with CHM13> -S CHM13 -s HG002 -t 64 --read-likelihood \
-    --preset ont --phased --ploidy-preset chm13v2.XY --anchors-min-q 10 \
-    --gaf-reads <sorted GAF> --gaf-index <GAF .tbi> --anchors-out anchors.tsv > calls.vcf
-```
-
-| Option | Effect |
-|---|---|
-| `--preset ont` | Settings for ONT reads: read phasing, regenotyping, ONT gap costs |
-| `--phased` | Phased genotypes from the linkage model |
-| `--ploidy-preset chm13v2.XY` | One copy of chrX and chrY outside the pseudoautosomal regions |
-| `--anchors-min-q 10` | A read joins an anchor only if its placement has confidence of at least Q10 |
-
-- `wholegenome: true` makes this one call (`-S <ref_sample>`), split per chromosome afterwards. Without it, the
-  workflow runs one call per chromosome (`-p <ref_sample>#0#<chrom>`).
-- `vg_call.read_source: tabix` reads the sorted GAF through its tabix index; `gafbase` reads GBZ-base and GAF-base
-  databases that the workflow builds first (rules `gbz_db`, `gaf_db`). For a whole-genome call tabix is the faster
-  one.
-- The read files are copied to node-local scratch first: every read window is a random read, which over a network
-  filesystem pays the latency each time.
-- `vg.info` beside the output records the build (commit, date, flags) and the exact command. A call fails if the
-  anchors' `#vg-version` does not name the set's commit, or if its VCF has no records.
-- The same job then moves the anchors' pins to junctions ([Pin offsets](#pin-offsets)), so the anchors TSV the
-  later steps read is always the fixed one.
-- vg is built with `scripts/build_vg.sh <commit>`: a static binary `vg_<sha9>` plus `vg_<sha9>.info`, built for the
-  nehalem x86-64 target so it runs on any node. Unset `CPATH` and similar include-path variables first: headers
-  from other installs on those paths can break the static link.
-
-## Pin offsets
-
-The anchors TSV gives each pin as the index of a base: on strand 0 the pin follows base `offset`, on strand 1 it
-precedes it. shasta2 places an anchor at a junction, the number of bases before it in the oriented read, and moves
-it to the other strand as `read length - position`. The converter writes strand 0 as given and strand 1 as
-`length - 1 - offset`, so every pin lands one base short of its junction. On one strand that is a uniform shift;
-across strands it is 2 bp, and two pins 2 bp apart on opposite strands reach shasta2 at the same read position.
-shasta2 then stops with "Invalid Journey ... Two anchors at the same position of an oriented read".
-
-`scripts/fix_pin_offsets.py` moves the pins so the converter emits junctions: strand 0 `offset + 1`, strand 1
-`offset - 1`. It drops pins at the very end of a read, which have no sequence past them, and checks that no two pins
-of a read share a junction. Anchors of neighbouring sites can share a read position genuinely; `--drop-collisions`
-removes those pins (the read keeps its other anchors), lists them, and checks again. The output carries a `#note`
-line saying it was rewritten.
-
-Until vg call writes junctions itself, the vg call step runs the fix on every call it makes, with each read's length
-from `vg_call.full_reads_fasta`'s `.fai`, and records it in `vg.info`. On PGA cov 10's whole-genome call (581
-million pins) it takes about 30 minutes and 25 GB, after vg call's 41 minutes.
-
-- It runs only when vg call runs. A call made before, or made elsewhere and placed in `<vgcall_dir>` already fixed
-  (as PGA cov 10's was), is never shifted twice.
-- `fix_pin_offsets: false` on an anchor set skips it, for a vg build that writes junctions itself.
-- A `raw_tsv` set is used as given: run `scripts/fix_pin_offsets.py` on it first.
-
-## Splitting the call per chromosome
-
-Rule `chrom_node_ranges` reads the first and last node of each CHM13 path. Each chromosome owns the block of node
-IDs up to the next chromosome's first node, because the graph numbers every chromosome's nodes, non-reference ones
-included, in one block. `scripts/split_anchors_by_chrom.py` cuts the anchors and the VCF by these blocks, all
-chromosomes in one pass, and checks that every VCF record's snarl lies in its chromosome's block.
-
-## Reads per chromosome
-
-Each chromosome is assembled from its own reads, `reads_fasta` with `{chrom}` filled in.
-
-- **The reads its anchors name** (rule `reads_from_anchors`, the default for whole-genome sets): every read in the
-  chromosome's anchors, pulled from `full_reads_fasta`, all chromosomes in one pass. shasta2 with external anchors
-  cannot use a read without anchors anyway.
-- **The reads aligned to it** (rules `gaf_read_chroms`, `reads_from_gaf`, `check_gaf_reads`): every read whose
-  alignment lies in the chromosome's node block, at any mapping quality. This set suits a comparison with another
-  assembler on the same reads; `check_gaf_reads` fails unless it contains every read the anchors name.
-- `reads_fasta_by_chrom: {chr20: <FASTA>}` overrides the reads for the chromosomes it names.
-
-## Anchors TSV to JSON
-
-Rule `tsv_to_json` converts a chromosome's anchors to the JSON the later steps read, in the `anchor_oriented` frame:
-strand-1 offsets are reflected with the read length (rule `read_lengths`), so one coordinate means the same place
-on both strands. Downstream scripts refuse the unreflected frame rather than reflect twice.
-
-- Anchor names are `<snarl>@s<slot>@n<node>`. Two pins of a site can share a node (an off-panel edit inside one
-  node); `scripts/vgcall_anchors_to_json_pin.py` names those `<snarl>@s<slot>@n<node>@p<pin>`.
-- Beside the JSON: `anchors.anchor_meta.tsv`, the site annotations of every anchor (GQN, reliability and others),
-  which the filters read, and `anchors.meta.json`, the provenance each step extends.
-
-## VNTR pruning
-
-In long VNTRs and tandem-repeat arrays, reads disagree about where an anchor is: ONT length errors add up over the
-repeat, and HG002 can carry copies the graph lacks, whose reads are pinned to the graph's copies. shasta2 follows
-those anchors and collapses or breaks the repeat. Pruning drops the anchors inside such repeats and keeps their
-flanks, so shasta2 crosses the repeat on read overlap alone.
-
-| Stage | Script | Output |
+| Step | What and why | Time / peak memory |
 |---|---|---|
-| 1 | `01_journeys_edges.py` | each read's anchor sequence and the edges between anchors |
-| 2 | `02_self_match.py` | 12-mer self-matches around each anchor (repetitive sequence) |
-| 3 | `03_score_cluster.py` | length stutter per edge, CHM13 placement, clusters (`vntr` = stutter and self-match; `selfmatch`-only) |
-| 7 | `07_prune_candidates.py` | the drop list for the mode |
-| 8 | `08_apply_drops.py` | the pruned anchors |
+| panel graph | The pangenome graph without the sample being assembled (`graph.remove_samples`): its own haplotypes must not be among those it is compared with. `vg gbwt -R` removes the sample's paths; nodes keep their IDs. | 18 min / 216 GB |
+| r-index, distance index | What the haplotype index is built from. The distance index covers the top-level chains only, oriented along CHM13 (`-P CHM13`); without `-P`, the unclipped graph has a top-level chain that is a loop and the index build fails after hours. | 17 min / 102 GB, 30 min / 172 GB |
+| haplotype index | `vg haplotypes -H`: the top-level chains cut into subchains of about 10 kb, with the k-mers that tell each subchain's haplotypes apart (`--subchain-kmers`, which `--preset model` needs). Once per graph and sampling vg. | 15.7 h / 476 GB |
+| k-mer counts | kmc, k = 29, of the reads that are mapped and called, so that one read set carries the whole run. | 31 min / 115 GB |
+| sampling | `vg haplotypes --preset model`: the two haplotypes that best fit the k-mer counts, then 30 more chosen greedily, plus CHM13. `--ignore-homopolymers 8` leaves out k-mers with long homopolymers, which ONT reads get wrong. | 56 min / 153 GB |
+| graph without CHM13 | With CHM13 in the graph, Giraffe can place a read that the sampled haplotypes fit imperfectly on the reference, away from the sample's alleles. Node IDs are kept, so the alignments are also valid in the sampled graph. | 6 min / 53 GB |
+| Giraffe indexes, Giraffe | `vg autoindex` (long-read or short-read indexes) on the graph without CHM13, then Giraffe. Unmapped reads are dropped and the rest counted per mapping quality (`mapping_stats.tsv`). | 44 min / 154 GB, 2.6 h / 65 GB on 64 threads |
+| sort | `vg gamsort -G`, bgzip and `tabix -p gaf`, so that vg call can fetch each site's reads. | 46 min / 162 GB |
+| vg call | On the sampled graph with CHM13: genotyping, then (`--read-consensus`) a consensus of each called haplotype's reads where it explains them better, and (`--assemble-alleles`) hifiasm assemblies of the reads around large sites the consensus cannot take. Writes the phased VCF and, with `--graph-out`, the graph with the two called haplotypes as paths. The alignments are first copied to `tmp_dir` (70 GB), as reading them from shared storage is much slower. | 3.8 h / 181 GB, 203 GB with hifiasm |
+| assembly | The called haplotypes spelled from that graph, as FASTA: `<sample>_vgcall_hap<1 or 2>_<chromosome>_ps<phase block>`. A chromosome's haplotype comes in more than one piece where phasing breaks. | 16 min / 190 GB |
 
-A mode is built from letters:
+From scratch, a whole-genome run takes about 26 h; from the haplotype index on, about 9 h.
 
-| Part | Drops |
-|---|---|
-| `interior` | every member anchor of a long VNTR cluster (flank anchors kept) |
-| `S<n>` | a VNTR cluster counts as long from `n` bp of read or CHM13 span (default `vntr_pruning.min_span`); `S0` makes every VNTR cluster long |
-| `H<n>` | also the members of long self-match-only clusters with at least `n` het sites per kb of CHM13 span |
-| `A<s>` | also every anchor inside a long tandem-repeat array (`array_bed`; arrays touching cenSat left out) that holds a cluster with stutter of at least `s` |
-| `X<d>`, `D<d>` | windows where reads agree on a length change of at least `d` bp but place it in different edges; single read pins |
-| `P<n>` | instead: only the anchors misplaced in at least `n`% of their reads |
+## vg builds and pull requests
 
-PGA cov 10 uses `interiorH10A20S0`. Each mode makes a copy `<set>_vntr<Mode>` of every anchor set, which reuses the
-set's converted anchors through symlinks (rule `link_raw_anchors`). Stages 1 to 3 run once per set and chromosome
-(about 3 minutes); the per-chromosome CHM13 walks they need come from the graph (rule `vntr_resources`).
+The workflow builds nothing. Each vg entry in the config names a commit and a binary, and the workflow stops if
+`<binary> version` does not report that commit. Steps run with three entries:
 
-## Quality filter
+- `vg.main`, a vg release or master commit: graph preparation and Giraffe;
+- `vg.sampling`, while the sampling we use is in pull request 5112: the haplotype index and the sampling;
+- each call's `vg`, a commit of pull request 5134 for now.
 
-Each anchor carries its site's annotations from vg call. Two are thresholded:
+`scripts/build_vg.sh <commit> [<pull request>]` builds exactly the given commit or release tag as a static binary,
+`$VG_BUILDS/vg_<first 9 characters of the commit>`, with a `.info` file saying what it was built from. A pull request's commits are
+fetched from vgteam/vg, whichever fork they were pushed from. The workflow never follows a pull request's newest
+commit: to see it, `git ls-remote https://github.com/vgteam/vg refs/pull/5112/head`; to move to it, build it and
+change the config. Results folders carry the commit, so the results of the old commit stay next to the new ones.
 
-- **GQN**: a normalized genotype quality in [-1, 1]; negative when the linkage model called against the reads.
-- **Reliability**: the site's mean read score.
+A new commit of `vg.sampling` builds a new haplotype index (about 16 h): the index format changed within pull
+request 5112, so the workflow keeps one index per sampling commit. When the pull request is merged, point
+`vg.sampling` at a master commit, or leave it out to use `vg.main`. A new `vg.main` commit redoes the mapping (about
+4 h) and the calls after it, but not the graph preparation, which does not depend on the vg version.
 
-Both are site-level, so a site is kept or dropped whole. An anchor whose value is `.` (undefined) is dropped, except
-fill anchors with `keep_fill: true`: they mark unbranched stretches and carry no site quality. PGA cov 10 keeps GQN
-≥ 0.3 and reliability ≥ 8 with `keep_fill: true` (folder `gqn0.3_rel8.0_fill`). Further options, each adding a
-suffix to the folder name, are documented at `qual_tag()` in the Snakefile (`combine: or`, SV and homozygous-anchor
-rescues).
+## Settings records and reruns
 
-## Coverage filter
+The launcher runs Snakemake with `--rerun-triggers mtime`: a step reruns only when one of its inputs is newer than
+its output. An edit to the workflow therefore never redoes finished steps, but neither would a changed setting. So
+each step that a setting changes writes a record next to its output: the input files (path and size), the vg
+options, the outputs, and under `run` the node, CPU, SLURM job and time it finished. Before every run the workflow
+compares the records with the config, leaving out `run`, and stops where they differ, naming the folder and the
+settings. Then either give the new settings a folder of their own (a new graph or read set name, or a `label`), or
+delete the old results to make them again.
 
-`macs: [10]` keeps anchors with at least 10 reads. A named keep-list can stand in for a number: `cov_policies:
-{<tag>: {keep_list: <file with {chrom}>}}`, or `cov_policy_dir: <dir>` where every subfolder `<tag>/` holds
-`<chrom>.txt`. The stage `mac<tag>/` then keeps exactly the anchors listed.
+The graph and the reads given in the config are never remade, so their time stamps cannot make the steps after
+them rerun. A new graph file needs a new `graph.name`.
 
-## shasta2
+## Reusing finished work
 
-### Build
+`graph.remove_samples: []` takes the graph as given, for example one already without the sample. Results made
+elsewhere can be linked into the results folders in place of the files a step makes, with the step's settings
+record written to match the config: Snakemake ages a link by the link itself, so the steps before it count as done.
+A dry run (`bash submit_workflow.sh --check`) shows what would run.
 
-Our changes to shasta2 are commits on branch `pga-325b9ac` of
-[shlokanegi/shasta2](https://github.com/shlokanegi/shasta2/tree/pga-325b9ac), a fork of shasta2 starting at 325b9ac.
-Build the commit that [CHANGELOG.md](../CHANGELOG.md) names:
+## Read types
 
-```bash
-git clone https://github.com/shlokanegi/shasta2.git && cd shasta2
-git checkout 0ff150a2b957c09b5052c14cddcc98afa5834f45
-mkdir ../shasta2-build && cd ../shasta2-build
-cmake ../shasta2 -DBUILD_PYTHON_MODULE=OFF && make all -j 16
-cp Executable/shasta2 /path/to/shasta2_325b9ac_bc1kmmpsc2pbx2pssd
-```
+`reads.type` is `ont`, `hifi` or `short`. ONT and HiFi reads are one FASTQ or BAM, mapped with Giraffe's
+long-read indexes; short reads are two FASTQs, mapped as pairs with the short-read indexes. The other settings
+that differ go in the config:
 
-### Our changes
+| | ONT | HiFi | short reads |
+|---|---|---|---|
+| sampling | `--ignore-homopolymers 8` | | |
+| `giraffe.preset` | `r10` | `hifi` | `default` |
+| vg call | `--preset ont` | `--preset hifi` | no preset |
 
-They are in bubble cleanup and in the pseudo-assembly step, one commit each, and the binary is named after them:
+`--assemble-alleles` needs `--preset ont`; for HiFi and short reads, vg call writes the VCF and the called
+haplotypes without assembling.
 
-- `bc1kmm`: bubble cleanup merges two branches only when their lengths differ by at least 1 kb, so heterozygous
-  STRs in the arms stay apart while copy-number bubbles in satellite arrays still merge.
-- `psc2`, `pbx2`: the pseudo-assembly no longer ends at small tangles and unphased bubbles; each is crossed by its
-  best-supported path, and the other edges stay as separate segments.
-- `pss`, `psst`, `pssc`: where the reads do not decide how a segment between two bubbles pairs its haplotypes, vg
-  call's haplotype slots (`@s0` / `@s1` in the anchor names) decide, carried through runs of uninformative bubbles.
-  In long homozygous stretches no read spans both bubbles, while vg call phases through the panel.
-- `pssd`: a segment at the coverage of one branch goes to that haplotype only, instead of being copied into both.
+## Benchmark
 
-[PGA_CHANGES.md](https://github.com/shlokanegi/shasta2/blob/pga-325b9ac/PGA_CHANGES.md) in the fork lists every
-commit with what it changes and why; the commit messages give the details. The pseudo-assembly step also logs every
-pairing decision to `ShastaRun/PseudoPhasing-opt20.tsv`.
-
-### Configuration and run
-
-- The conf, `ONT-R10.4.1-sup5.0.0-40x-60kb-Q25-pangenome-2026.10.08.conf`, ships in shasta2's `conf/` folder: settings
-  for external anchors (anchor-graph edge coverage thresholds 6 reads and 0.25 as a fraction, superbubble distance
-  100, MSA1, the R10.4.1 sup5.0.0 homopolymer model, pseudo-assembly on). PGA cov 10 overrides one setting:
-  `--min-anchor-graph-edge-coverage-fraction 0.15`.
-- The workflow adds `--external-anchors-name <anchors> --k 0 --min-read-length 0 --write-assembly-details
-  --write-intermediate-assembly-stages=1`, then the parameter set's options. Options on the command line override
-  the conf.
-- shasta2 maps its binary data into memory, which fails on some network filesystems (SIGBUS), so it runs in
-  node-local scratch (`$TMPDIR`, else `tmp_dir`) and the run is copied back.
-- **Anchor conversion.** The JSON anchors are written in shasta2's binary `ExternalAnchors` format by shasta2's
-  Python module, inside the image `quay.io/shnegi/test-shasta2:b2fe0b9`
-  ([`containers/shasta2-convert/`](../containers/shasta2-convert/)). Read names become shasta2 read indices in the
-  order of the reads FASTA. The image's module (shasta2 b2fe0b9) writes the format 325b9ac reads.
-- Outputs: `Assembly-Final.fasta` (the assembly graph's contigs) and `Assembly-Pseudo.fasta` (the pseudo-assembly:
-  two haplotype sequences per chromosome where the graph allows). For a parameter set that lists
-  `--create-pseudo-assembly`, the workflow also writes the pseudo-assembly's graph without sequences
-  (`Assembly-Pseudo-NoSequence.gfa`, small enough for Bandage).
-- shasta2 numbers the anchors by their place in the JSON; `anchors/<qual>/mac<N>/AnchorsFromJson.csv` turns those
-  numbers, as they appear in `AssemblyDetails-Final.csv` and the GFAs, back into anchor names.
-
-## Anchor funnel
-
-`funnel/<qual>__mac<N>.tsv` counts the homozygous and heterozygous sites left after each filter stage (raw,
-VNTR-pruned, quality, coverage), and `funnel/anchor_funnel.png` plots them per anchor set. Anchor totals can look
-healthy while the het sites that phase the assembly have been filtered away.
-
-## How the sweep shares work
-
-The results path follows the steps, so each step is computed once and shared by everything after it:
-
-```
-results/<run>/<chrom>/<set>/anchors/<qual>/mac<N>/        anchors after each stage
-results/<run>/<chrom>/<set>/asm/<qual>/mac<N>/<shasta2>/  one assembly
-```
-
-With 2 quality filters, 3 coverage values and 2 shasta2 parameter sets, the quality filter runs twice and the
-coverage filter 6 times, instead of 12 times each. A shasta2 parameter set's folder name joins its options' short
-labels and values in order (`name:` replaces it); the workflow refuses two sets that would share a folder.
+`TARGETS=benchmark` compares each call's VCF with a truth set inside its benchmark regions. The calls are split into
+one ALT per record and kept to the reference's sequences. Records below 50 bp go to Aardvark (PASS calls only,
+genotype comparison); truvari bench (`--pick ac --passonly`) compares those of 50 bp or more, and truvari refine
+compares again, after realignment with MAFFT, where calls and truth describe the same change differently. A call
+on some paths (`paths:`) is compared inside those chromosomes' benchmark regions. For HG002 we use GIAB's v5.0q on CHM13v2.0, from
+`https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/AshkenazimTrio/HG002_NA24385_son/v5.0q/`.
 
 ## Resources
 
-Measured for PGA cov 10 on the 22 autosomes (Snakemake benchmark files; requests in the Snakefile are larger, see
-below).
+The threads, memory and time limit of each rule are at the top of the Snakefile; `resources` in the config replaces
+any of them, and a call's own `resources` replaces those of its vg call. Jobs go to the partitions in
+`partitions:` by their time limit: up to 1 h, up to 12 h, longer. `tmp_dir` must be on node-local disk with at
+least 150 GB free.
 
-| Step | Jobs | Longest | Peak memory |
-|---|---|---|---|
-| vg call, whole genome, 64 threads | 1 | 41 min | 158 GB |
-| pins moved to junctions (in the same job) | 1 | 30 min | 25 GB |
-| split per chromosome | 1 | 5 min | 0.4 GB |
-| reads per chromosome | 1 | 18 min | 1.3 GB |
-| TSV to JSON | 22 | 1.5 min | 0.4 GB |
-| VNTR detection, 16 threads | 22 | 5.5 min | 77 GB |
-| VNTR drop list and pruning | 22 | 1 min | 4.2 GB |
-| quality and coverage filters | 22 | 2.6 min | 10.5 GB |
-| conversion to shasta2 format | 22 | 2 min | 10.3 GB |
-| shasta2, 16 threads | 22 | 19 min | 30 GB |
-
-The rules' memory requests are sized for the largest runs on our cluster (shasta2 asks for 400 GB). Lower them with
-`--set-resources`, e.g. `--set-resources shasta2_assembly:mem_mb=64000`, if your nodes are smaller. Every job writes
-its run time and peak memory to `benchmarks/`.
-
-## Working on the workflow
-
-- `submit_workflow.sh` runs Snakemake with `--rerun-triggers mtime`: a job reruns only when one of its inputs is
-  newer than its outputs. Snakemake's default would also redo every job whose command or parameters changed, so
-  an edit to the Snakefile would redo finished vg calls and assemblies. To redo a step on purpose, delete its
-  outputs.
-- A run is driven best by its own overlay and an explicit list of targets, so adding a setting does not change what
-  earlier runs ask for.
-- Keep `config.template.yaml` and `configs/examples/` in step with the Snakefile, and add every change to
-  [CHANGELOG.md](../CHANGELOG.md), with the commit of any tool whose version changed.
-
-## Known limitations
-
-- **Pin offsets are fixed after the call** ([Pin offsets](#pin-offsets)), until vg call writes junctions itself.
-- **shasta2 325b9ac is not deterministic across runs**: on identical anchors, reruns can differ in contig names and
-  order, and occasionally in sequence. Compare an assembly's evaluations only with evaluations of the same files.
-- **Cluster specifics**: SLURM and Snakemake 7 (`--cluster`); partition names default to `short`, `medium`, `long`
-  and `gpu` (set `partitions:` for yours).
-
-## Evaluation
-
-The workflow stops at the assemblies. Evaluating them is a separate, optional step, not part of this workflow; they
-can be evaluated with GQC. We use our fork, branch [`pga-v1.1.2`](https://github.com/shlokanegi/GQC/tree/pga-v1.1.2) at commit [`5c28ce9`](https://github.com/shlokanegi/GQC/commit/5c28ce9): GQC
-v1.1.2 plus [our changes](https://github.com/shlokanegi/GQC/blob/pga-v1.1.2/PGA_CHANGES.md). Each run writes `<assembly>.extendedstats.tsv`, a table of the numbers we
-compare assemblies by, and draws plots only with `--plots`.
+The launcher asks SLURM for each job's state (`scripts/slurm_status.sh`), so a job that SLURM stops, for its time
+limit or memory, fails its step; cancelling the controller cancels its jobs.

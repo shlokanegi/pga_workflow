@@ -1,129 +1,117 @@
 # PGA: Pangenome Guided Genome Assembly
 
-A Snakemake workflow that assembles a diploid genome from ONT reads with help from a human pangenome. `vg call`
-genotypes the reads against a haplotype-sampled pangenome graph and writes **anchors**: groups of read positions
-that sit at the same place on the same haplotype. [shasta2](https://github.com/paoloshasta/shasta2) assembles from
-those anchors instead of finding its own. The workflow runs everything from the vg call to the assemblies, one
-assembly per chromosome, and can sweep the settings of any step. It is developed on HG002 and stops at the
-assemblies; evaluating them is a separate step ([Evaluation](#evaluation)).
+A Snakemake workflow that assembles a diploid human genome from long reads with help from a pangenome. It samples
+from the pangenome the haplotypes that fit the reads, maps the reads to them, and runs `vg call`, which genotypes
+the reads, assembles with hifiasm the regions the sampled haplotypes do not explain, and writes the two called
+haplotypes. The workflow turns those into one FASTA per chromosome. It is developed on HG002 with ONT reads, and
+can also take PacBio HiFi or short reads.
 
-> **Branches.** `master` is the vg call workflow (November 2026 on). The earlier workflow, which built anchors with
-> [vg_anchors](https://github.com/shlokanegi/vg_anchors), is on branch
-> [`vg-anchors-version`](https://github.com/shlokanegi/pga_workflow/tree/vg-anchors-version) (tag `vg-anchors-final`).
+> **Branches.** `master` is this workflow (December 2026 on). Earlier workflows are on
+> [`vg-call-shasta2-version`](https://github.com/shlokanegi/pga_workflow/tree/vg-call-shasta2-version) (anchors
+> from vg call, assembled with shasta2) and
+> [`vg-anchors-version`](https://github.com/shlokanegi/pga_workflow/tree/vg-anchors-version) (anchors from
+> vg_anchors).
 
 ## Pipeline
 
 ```
- ONT reads ─► haplotype-sampled graph ─► Giraffe alignments (sorted GAF)      made beforehand (docs/DETAILS.md)
-                                              │
- 1  vg call --read-likelihood --anchors-out, pin offsets moved to junctions   one whole-genome job
- 2  split per chromosome; each chromosome's reads are the reads its anchors name
- 3  anchors TSV ─► anchors JSON
- 4  VNTR pruning              drop anchors that reads place inconsistently in long VNTRs and repeat arrays
- 5  quality filter            GQN ≥ 0.3 and reliability ≥ 8; fill anchors kept
- 6  coverage filter           anchors with ≥ 10 reads ("cov 10")
- 7  shasta2                   assembly from the external anchors: Assembly-Final and Assembly-Pseudo
+ pangenome graph ─► remove HG002 ─► r-index + distance index ─► haplotype index (.hapl)
+ reads ─► k-mer counts ──────────────────────────────────────────────┐   │
+                              vg haplotypes: 32 haplotypes + CHM13 ◄──┴───┘
+ sampled graph ─► remove CHM13 ─► Giraffe indexes ─► Giraffe ─► sorted alignments (GAF)
+ sampled graph + alignments ─► vg call ─► VCF, and a graph with the two called haplotypes ─► assembly FASTA
+ optional, for HG002: the VCF against the GIAB truth set (Aardvark, truvari)
 ```
 
-Steps 4 to 7 are sweep axes. Give several values for any of them and every combination is assembled, with each
-step computed once and shared by everything downstream of it.
+CHM13 stays in the sampled graph because vg call reports positions on it, but it is removed for mapping, so that
+reads are placed on the sampled haplotypes rather than on the reference.
 
-## The current method: PGA cov 10
+## Current method
 
-[`configs/examples/pga_cov10.overlay.yaml`](configs/examples/pga_cov10.overlay.yaml) is the configuration of the
-current PGA assemblies; [CHANGELOG.md](CHANGELOG.md) lists every tool version with links.
-
-| Step | Setting |
+| Step | Version and settings |
 |---|---|
-| Graph | Unclipped HPRC Minigraph-Cactus graph (CHM13) without HG002; `vg haplotypes --preset model`, 32 haplotypes plus CHM13, sampled with the reads' own k-mers |
-| Alignment | `vg giraffe --parameter-preset r10` to the sampled graph without the CHM13 paths |
-| Anchors | `vg call` 8d3cc33ef: `--read-likelihood --preset ont --phased --ploidy-preset chm13v2.XY --anchors-min-q 10`, whole genome |
-| VNTR pruning | `interiorH10A20S0` |
-| Filters | GQN ≥ 0.3 and reliability ≥ 8 (fill anchors kept), then ≥ 10 reads per anchor |
-| Assembly | shasta2 325b9ac with our changes ([fork](https://github.com/shlokanegi/shasta2/tree/pga-325b9ac), commit `0ff150a`), conf `ONT-R10.4.1-sup5.0.0-40x-60kb-Q25-pangenome-2026.10.08`, `--min-anchor-graph-edge-coverage-fraction 0.15` |
+| Graph | HPRC Minigraph-Cactus graph on CHM13, unclipped (`hprc-oct9-mc-chm13-pgrealign-noclip`), without HG002 |
+| Sampling | vg [`8c884b1e3`](https://github.com/vgteam/vg/commit/8c884b1e3f3ea12aeba36bdd9a88569642b8c9d4) ([PR #5112](https://github.com/vgteam/vg/pull/5112)): `--preset model --num-haplotypes 32 --ignore-homopolymers 8`, with the reads' own k-mers |
+| Mapping | vg [`9dd45124a`](https://github.com/vgteam/vg/commit/9dd45124ad5a846a177e8e21d03101cbadf15d23): Giraffe `--parameter-preset r10` |
+| Calling and assembly | vg [`5e5c070d8`](https://github.com/vgteam/vg/commit/5e5c070d8d28f5fbd9cbdca76c45b797fffdb449) ([PR #5134](https://github.com/vgteam/vg/pull/5134)): `--preset ont --phased --ploidy-preset chm13v2.XY --anchors-min-q 10 --read-consensus --assemble-alleles`, with hifiasm from [our fork](https://github.com/shlokanegi/hifiasm/tree/overlap-cap) |
+
+[CHANGELOG.md](CHANGELOG.md) lists every version in use, with links.
 
 ## Requirements
 
-- Linux and a SLURM cluster (each rule is submitted as its own job). Snakemake 7 (tested with 7.28.3; the
-  launcher uses `--cluster`, which Snakemake 8 removed).
-- Python 3.9 or later with numpy, scipy and pysam; PyYAML for `scripts/build_vg.sh`. R with ggplot2, dplyr, tidyr,
-  readr and scales for the anchor funnel plots.
-- vg, built with `scripts/build_vg.sh` at the commits in [CHANGELOG.md](CHANGELOG.md).
-- shasta2 built from [our fork](https://github.com/shlokanegi/shasta2/tree/pga-325b9ac) at the commit in
-  [CHANGELOG.md](CHANGELOG.md) ([docs/DETAILS.md](docs/DETAILS.md#build)), and Singularity (or Apptainer) for the
-  anchor-conversion image ([`containers/shasta2-convert/`](containers/shasta2-convert/)).
-- samtools.
-- For VNTR pruning: the CHM13 v2.0 cenSat annotation and the GIAB v3.6 CHM13 genome stratifications.
-
-Memory: the whole-genome vg call peaks at 158 GB (41 min on 64 threads, then about 30 min to move its pins); per
-chromosome, shasta2 stays under 30 GB and VNTR detection under 80 GB.
+- Linux and a SLURM cluster. Snakemake 7 (tested with 7.28.3; the launcher uses `--cluster`, which Snakemake 8
+  removed).
+- vg at the commits above, built with `scripts/build_vg.sh` (it needs
+  [vg's build dependencies](https://github.com/vgteam/vg#linux-install-dependencies): `make get-deps` on Ubuntu).
+- hifiasm from our fork (`make` in its `overlap-cap` branch).
+- kmc 3, samtools, bcftools, htslib 1.20 or later (`tabix -p gaf`), Python 3.
+- For the benchmark: [Aardvark](https://github.com/PacificBiosciences/aardvark), truvari 5 and MAFFT.
 
 ## Quick start
 
 ```bash
 git clone https://github.com/shlokanegi/pga_workflow.git && cd pga_workflow
-cp config.template.yaml config.yaml                                       # your paths; stays untracked
-cp configs/examples/pga_cov10.overlay.yaml configs/my_run.overlay.yaml    # your inputs; configs/ is untracked
-scripts/build_vg.sh 8d3cc33ef                                             # into config.yaml's vg_call.builds
+cp config.template.yaml config.yaml                # set the paths; config.yaml stays untracked
+export VG_BUILDS=/path/to/vg-builds
+scripts/build_vg.sh 9dd45124a                      # vg master
+scripts/build_vg.sh 8c884b1e3 5112                 # commits of pull requests: give the PR number
+scripts/build_vg.sh 5e5c070d8 5134
 mkdir -p logs/slurm_controller
-bash submit_workflow.sh --check configs/my_run.overlay.yaml               # dry run: prints the job count
-sbatch submit_workflow.sh configs/my_run.overlay.yaml                     # the run
-```
-
-`vg_call.full_reads_fasta` needs its `.fai` (`samtools faidx`): the vg call step reads each read's length from it
-to move vg call's pin offsets to the junctions shasta2 expects ([docs/DETAILS.md](docs/DETAILS.md#pin-offsets)).
-
-Without SLURM, run Snakemake directly with `--cores N` and the same `--configfile config.yaml <overlay>` arguments
-(`--configfile` takes every argument after it, so targets go before it).
-
-## Configuration
-
-`config.yaml` holds the paths and defaults for your site; an overlay holds one run's settings and is layered on it.
-Later files win: lists are replaced, mappings are merged key by key, so anchor sets belong in overlays. Every key
-is described in [`config.template.yaml`](config.template.yaml).
-
-| Key | What it sweeps or sets |
-|---|---|
-| `anchor_sets` | Named sets of anchors: a vg build and its `vg call` options (`vg_commit`, `vg_args`, `wholegenome: true`), or an existing anchors TSV (`raw_tsv`, `chrom`) |
-| `vntr_prune_modes` | VNTR pruning modes; each makes a pruned copy `<set>_vntr<Mode>` of every set |
-| `quals` | Quality filters: `{gqn, rel}`, plus options such as `keep_fill` |
-| `macs` | Minimum reads per anchor, or named keep-list policies |
-| `shasta2_params` | shasta2 parameter sets, each a list of options; they override the conf |
-| `chroms`, `run_name` | Chromosomes to assemble; the name of the results folder |
-| `compute_mode`, `partitions`, `tmp_dir` | Where jobs run and where they stage files |
-
-The folder of each assembly spells out its settings, and every step is computed once and shared:
-
-```
-results/<run_name>/<chrom>/<anchor set>/asm/<quality filter>/mac<N>/<shasta2 set>/ShastaRun/
+bash submit_workflow.sh --check                    # dry run: lists the jobs
+sbatch submit_workflow.sh                          # the run
 ```
 
 ## Outputs
 
 ```
-<vgcall_dir>/<set>/wholegenome/       anchors.tsv, calls.vcf, vg.info (build and exact command)
-<vgcall_dir>/<set>/chroms/            per-chromosome anchors, VCF and reads
-results/<run_name>/<chrom>/<set>/
-  anchors/raw/, anchors/<qual>/mac<N>/            the anchors at each filter stage (JSON + metadata)
-      mac<N>/AnchorsFromJson.csv                  shasta2's anchor ids -> anchor names
-  vntr/                                           VNTR clusters and drop lists
-  asm/<qual>/mac<N>/<shasta2 set>/ShastaRun/      Assembly-Final.fasta, Assembly-Pseudo.fasta, GFAs
-  funnel/                                         homozygous and heterozygous site counts at each filter stage
-logs/, benchmarks/                                each job's log, and its run time and peak memory
+results/graphs/<graph>/                      the panel graph and its indexes, shared by every read set
+results/reads/<reads>/                       the reads' k-mer counts
+  <graph>/sampled.vg<commit>/                the sampled graph
+    giraffe-<preset>.vg<commit>/             the graph without CHM13, its Giraffe indexes, reads.gaf.gz
+      call.vg<commit>[-<label>]/             one folder per vg call:
+        calls.vcf.gz                           the phased VCF
+        graph.gfa.gz                           the graph with the two called haplotypes
+        assembly.fa, assembly.by_chrom/        the assembly: all chromosomes, and one FASTA per chromosome
+        benchmark/benchmark.tsv                SNV, INDEL, SV: TP, FN, FP, precision, recall, F1 (when asked for)
 ```
+
+Each step's folder also holds `logs/` and a settings record: what made the results, and on which node.
+
+## Testing a vg build or option
+
+Add an entry to `calls:`, in config.yaml or in an overlay file holding only a `calls:` list:
+
+```bash
+sbatch submit_workflow.sh configs/my_test.yaml
+```
+
+Only the new call and its assembly run; the steps before it are shared. Calls with the same vg commit need a
+`label`, and `paths: [CHM13#0#chr20]` calls one chromosome. A newer commit of vg haplotypes or Giraffe gets
+results folders of its own in the same way.
+
+## Benchmark
+
+For a sample with a truth set (we use HG002 with GIAB's v5.0q on CHM13v2.0), ask for the benchmark target:
+
+```bash
+TARGETS="all benchmark" sbatch submit_workflow.sh
+```
+
+It compares each call's VCF inside the truth set's benchmark regions: small variants with Aardvark, structural
+variants with truvari bench and refine. `benchmark.tsv` in the alignments folder lists the calls in the config.
 
 ## Evaluation
 
-Evaluation is not part of this workflow, and is optional. The assemblies can be evaluated with GQC; we use our
-fork, branch [`pga-v1.1.2`](https://github.com/shlokanegi/GQC/tree/pga-v1.1.2) at commit [`5c28ce9`](https://github.com/shlokanegi/GQC/commit/5c28ce9) (GQC v1.1.2 plus
-[our changes](https://github.com/shlokanegi/GQC/blob/pga-v1.1.2/PGA_CHANGES.md)), which writes a table of the numbers we compare assemblies by,
-`<assembly>.extendedstats.tsv`, at the end of every run.
+The assemblies can be evaluated with GQC. We use our fork, branch
+[`pga-v1.1.2`](https://github.com/shlokanegi/GQC/tree/pga-v1.1.2) at commit
+[`482faf3`](https://github.com/shlokanegi/GQC/commit/482faf385993adcb3c75bf044b28479a11116439), on the
+per-chromosome FASTA files; its README explains the inputs and options.
 
 ## Documentation
 
-- [docs/DETAILS.md](docs/DETAILS.md): inputs, each step and why it is there, our shasta2 changes, resources and
-  known limitations.
-- [CHANGELOG.md](CHANGELOG.md): what changed, when, and the exact version of every tool, with links.
+- [docs/DETAILS.md](docs/DETAILS.md): each step and why it is there, vg builds and pull requests, how results are
+  reused, other read types, resources.
+- [CHANGELOG.md](CHANGELOG.md): what changed, when, and the version of every tool.
 
 ## License
 

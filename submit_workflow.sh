@@ -1,24 +1,23 @@
 #!/bin/bash
-# Controller job: runs Snakemake, which submits every rule as its own SLURM job (partition, threads, memory
-# and time from the rule's `resources:`) and waits for them to finish.
+# Controller job: runs Snakemake, which submits every step as its own SLURM job (partition, threads, memory and time
+# from the rule) and waits for them to finish.
 #
-#   mkdir -p logs/slurm_controller                          # once: SLURM opens the log before the script runs
-#   sbatch submit_workflow.sh [overlay.yaml ...]            # from the workflow folder
-#   bash submit_workflow.sh --check [overlay.yaml ...]      # dry run only; submits nothing
+#   mkdir -p logs/slurm_controller                      # once: SLURM opens the log before the script runs
+#   sbatch submit_workflow.sh [overlay.yaml ...]        # from the workflow folder
+#   bash submit_workflow.sh --check [overlay.yaml ...]  # dry run only: lists the jobs, submits nothing
 #
-# config.yaml is read first and the overlays are layered on it in the order given, e.g.
-#   sbatch submit_workflow.sh configs/my_run.overlay.yaml
-# TARGETS="<file> ..." builds only those files (default: rule all), e.g. the whole-genome vg call (pins fixed) alone:
-#   TARGETS=results/vgcall/<set>/wholegenome/anchors.tsv sbatch submit_workflow.sh configs/my_run.overlay.yaml
+# config.yaml is read first; overlays are layered on it in the order given (mappings merged key by key, lists
+# replaced), so a file holding only a `calls:` list runs those calls on the config's reads and graph.
+# TARGETS="..." runs only those targets instead of the assemblies:
+#   TARGETS=graph sbatch submit_workflow.sh                 # the panel graph and its haplotype index
+#   TARGETS=alignments sbatch submit_workflow.sh            # everything up to the sorted alignments
+#   TARGETS="all benchmark" sbatch submit_workflow.sh       # the assemblies, and each call's benchmark
 #
-# The controller needs little CPU or memory, but it must stay alive until the last job ends (a whole-genome run
-# takes several hours), so queue it on a partition that allows multi-day jobs; `sbatch -p <partition>` overrides
-# the line below. The rules' own partitions come from the config (compute_mode, partitions).
-#
-# Submit from the workflow folder: SLURM resolves the relative --output path below against the folder sbatch was
-# run from, and the script finds the workflow through SLURM_SUBMIT_DIR (under sbatch, $0 is a copy in SLURM's
-# spool directory).
-#SBATCH --job-name=pga-wf
+# The controller needs little CPU or memory but must outlive the last job (the haplotype index alone takes most of a
+# day), so queue it where multi-day jobs are allowed; `sbatch -p <partition>` overrides the line below. Submit from
+# the workflow folder: SLURM resolves the --output path against the folder sbatch was run from. Cancelling the
+# controller (scancel) also cancels the jobs it submitted.
+#SBATCH --job-name=pga
 #SBATCH --partition=long
 #SBATCH --cpus-per-task=1
 #SBATCH --mem=4G
@@ -26,9 +25,12 @@
 #SBATCH --output=logs/slurm_controller/%x_%j.out
 set -uo pipefail
 
-WF_DIR=${SLURM_SUBMIT_DIR:-$(pwd)}
-cd "$WF_DIR" || { echo "FATAL: cannot cd to $WF_DIR" >&2; exit 1; }
-[ -s config.yaml ] || { echo "FATAL: no config.yaml in $WF_DIR (copy config.template.yaml to config.yaml)" >&2; exit 1; }
+# The workflow folder: this script's own when it is run from there (also inside an srun or salloc allocation), else
+# the folder sbatch was run from (sbatch runs a copy of the script in another folder).
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+if [ -e "$here/Snakefile" ]; then cd "$here"; else cd "${SLURM_SUBMIT_DIR:-$PWD}" || exit 1; fi
+[ -e Snakefile ] || { echo "FATAL: no Snakefile in $PWD; submit from the workflow folder" >&2; exit 1; }
+[ -s config.yaml ] || { echo "FATAL: no config.yaml here (copy config.template.yaml to config.yaml)" >&2; exit 1; }
 mkdir -p logs/slurm logs/slurm_controller
 
 CHECK=0
@@ -40,51 +42,49 @@ for a in "$@"; do
            OVERLAYS+=("$a") ;;
     esac
 done
-# --configfile takes every argument after it, so it goes last on each command line below, after the targets.
-CFG=(--configfile config.yaml "${OVERLAYS[@]}")
-# --rerun-triggers mtime: a job reruns only when an input is newer than its outputs. Snakemake's default also reruns a
-# job whose command or parameters changed since it ran, so an edit to the workflow would redo finished vg calls and
-# assemblies; to redo a step on purpose, delete its outputs.
-TRIG=(--rerun-triggers mtime)
-read -r -a TGT <<< "${TARGETS:-}"
+read -r -d '' -a TGT <<< "${TARGETS:-}"    # split on spaces and newlines
+# --rerun-triggers and --configfile take every argument after them, so the targets come first on each command line.
+# --rerun-triggers mtime: a step reruns only when one of its inputs is newer than its output. Snakemake's default
+#   also reruns a step whose command changed, so an edit to the workflow would redo steps of many hours. Changed
+#   settings are caught by the workflow's settings records instead (docs/DETAILS.md).
+# --rerun-incomplete: the outputs of a job killed mid-write are made again instead of trusted.
+COMMON=(--rerun-triggers mtime --rerun-incomplete --configfile config.yaml "${OVERLAYS[@]}")
 
-# run_name for the log banner: the last file that sets it wins, as in Snakemake.
-RUN_NAME=
-for f in config.yaml "${OVERLAYS[@]}"; do
-    v=$(grep -E '^run_name:' "$f" | tail -1 | sed -E 's/^run_name:[[:space:]]*"?([^"#[:space:]]*)"?.*/\1/')
-    [ -n "$v" ] && RUN_NAME=$v
-done
-echo "[$(date +%T)] PGA workflow controller starting, run_name=${RUN_NAME:-?}, overlays: ${OVERLAYS[*]:-none}," \
-     "targets: ${TGT[*]:-rule all}"
-echo "[$(date +%T)] snakemake $(snakemake --version)"
-
+echo "[$(date +%T)] snakemake $(snakemake --version); overlays: ${OVERLAYS[*]:-none}; targets: ${TGT[*]:-all}"
 dry=logs/slurm_controller/dryrun_${SLURM_JOB_ID:-manual_$$}.log
-# --rerun-incomplete as in the real run: a job killed mid-write leaves outputs marked incomplete, which the real
-# run redoes but a plain dry run refuses.
-if ! snakemake "${TGT[@]}" --dry-run --rerun-incomplete "${TRIG[@]}" "${CFG[@]}" > "$dry" 2>&1; then
+# --cores: a dry run caps every step at its cores (1 by default), so give it enough to show each step's threads.
+if ! snakemake "${TGT[@]}" --dry-run --cores 1024 "${COMMON[@]}" > "$dry" 2>&1; then
     echo "FATAL: dry run failed, see $dry" >&2
-    tail -40 "$dry" >&2
+    tail -30 "$dry" >&2
     exit 1
 fi
-# Snakemake prints the job-stats table twice (plan and summary); take the last.
-njobs=$(grep -E '^total' "$dry" | tail -1 | awk '{print $2}')
-echo "[$(date +%T)] dry run OK: ${njobs:-0} jobs planned (log $dry)"
-if [ "$CHECK" = 1 ]; then
-    echo "[$(date +%T)] --check: stopping before submission"
-    exit 0
-fi
+# The job table: from its header to the first blank line after it.
+awk '/^job +count/ {on = 1} on && NF == 0 {exit} on' "$dry"
+echo "[$(date +%T)] dry run OK (full log: $dry)"
+[ "$CHECK" = 1 ] && exit 0
 
-# --keep-going: one configuration failing (e.g. too few anchors left to assemble) does not stop the others.
-# --rerun-incomplete: outputs of a job killed mid-write are redone instead of trusted.
+# --cluster-status: each job's state from SLURM, so a job SLURM kills fails its step instead of being waited for;
+#   --cluster-cancel: how Snakemake cancels its jobs. Both need the job id, which sbatch --parsable prints.
 # --latency-wait 60: a network filesystem can show a job's output some time after the job ends.
+#
+# scancel (or the time limit) sends the controller SIGTERM, and SLURM kills it 120 s later. On SIGTERM Snakemake only
+# waits for its running jobs, which would then outlive it; on SIGINT it cancels them. So Snakemake runs in the
+# background and the trap passes it a SIGINT. set -m: without job control, a background process ignores SIGINT.
+set -m
 snakemake "${TGT[@]}" \
     --keep-going \
-    --rerun-incomplete \
     -j 20 \
-    --cluster 'sbatch -p {resources.slurm_partition} -c {threads} --mem {resources.mem_mb} -t {resources.runtime} -o logs/slurm/%x_%j.out -J pga_{rule}' \
+    --cluster 'sbatch --parsable -p {resources.slurm_partition} -c {threads} --mem {resources.mem_mb} -t {resources.runtime} -o logs/slurm/%x_%j.out -J pga_{rule}' \
+    --cluster-status scripts/slurm_status.sh \
+    --cluster-cancel scancel \
+    --max-status-checks-per-second 0.2 \
     --latency-wait 60 \
-    "${TRIG[@]}" \
-    "${CFG[@]}"
+    "${COMMON[@]}" &
+pid=$!
+trap 'echo "[$(date +%T)] stopping: cancelling the jobs"; kill -INT "$pid" 2>/dev/null' TERM INT
+wait "$pid"
 status=$?
+# A signal ends the first wait early: wait for Snakemake to cancel its jobs and exit.
+while kill -0 "$pid" 2>/dev/null; do wait "$pid"; status=$?; done
 echo "[$(date +%T)] snakemake exited $status"
 exit $status

@@ -3,6 +3,43 @@
 Newest entry first. Each entry says what changed and why. When a tool's version changes, the entry gives the new
 version with a link to its commit; the first entry lists every version in use.
 
+## 2026-12-15
+
+### A whole-genome vg call workflow replaces the vg call + shasta2 workflow
+
+vg call now assembles the genome itself ([vg PR #5134](https://github.com/vgteam/vg/pull/5134): a consensus of the
+reads where they disagree with the calls, and hifiasm assemblies where the sampled haplotypes cannot explain them),
+so the workflow is rebuilt around it, without shasta2. It also starts earlier: from the pangenome graph rather than
+a finished vg call. It removes the sample from the graph, builds the haplotype index, samples haplotypes with the
+reads' own k-mers, maps the reads to the sampled graph without CHM13, runs vg call, and writes the two called
+haplotypes as FASTA. The vg call + shasta2 workflow is on branch
+[`vg-call-shasta2-version`](https://github.com/shlokanegi/pga_workflow/tree/vg-call-shasta2-version) (tag
+`vg-call-shasta2-final`); the entries below this one describe it and the workflows before it.
+
+- Every vg build is named by commit in the config, and the workflow checks each binary against its commit.
+  `scripts/build_vg.sh` builds a commit, also one that is only in an open pull request.
+- Several vg calls (other builds, other options) share one sampling and mapping, each in its own folder.
+- ONT, HiFi and short reads.
+- Each step records its settings and where it ran; the workflow stops where the config asks for other settings
+  than existing results were made with.
+- An optional benchmark of each call's VCF against a truth set (Aardvark, truvari).
+- Evaluating the assemblies stays outside the workflow (GQC).
+
+| Tool | Version | Used for |
+|---|---|---|
+| vg | [`9dd45124a`](https://github.com/vgteam/vg/commit/9dd45124ad5a846a177e8e21d03101cbadf15d23) (master, 2026-11-13) | graph preparation, Giraffe |
+| vg | [`8c884b1e3`](https://github.com/vgteam/vg/commit/8c884b1e3f3ea12aeba36bdd9a88569642b8c9d4), [PR #5112](https://github.com/vgteam/vg/pull/5112) | haplotype index, sampling |
+| vg | [`5e5c070d8`](https://github.com/vgteam/vg/commit/5e5c070d8d28f5fbd9cbdca76c45b797fffdb449), [PR #5134](https://github.com/vgteam/vg/pull/5134) | vg call and its assemblies |
+| hifiasm | [`28b7f8b`](https://github.com/shlokanegi/hifiasm/commit/28b7f8ba116908a08c9e21fca31245bd5bd5f448), branch [`overlap-cap`](https://github.com/shlokanegi/hifiasm/tree/overlap-cap) of our fork: 0.25.0 with a speed-up branch, and `--ovlp-cap` 3.5 by default | assemblies inside vg call |
+| kmc | 3.2.1 | k-mer counts |
+| samtools, bcftools | 1.13 | |
+| htslib (bgzip, tabix) | 1.19.1-29-g3cfe876, with GAF indexing (released in 1.20) | |
+| Aardvark | [v1.0.0](https://github.com/PacificBiosciences/aardvark/releases/tag/v1.0.0) | benchmark |
+| truvari | 5.4.0 | benchmark |
+| MAFFT | 7.505 | benchmark (truvari refine) |
+| Snakemake | 7.28.3 | |
+| GQC | [`482faf3`](https://github.com/shlokanegi/GQC/commit/482faf385993adcb3c75bf044b28479a11116439), branch [`pga-v1.1.2`](https://github.com/shlokanegi/GQC/tree/pga-v1.1.2) of our fork | evaluation, outside the workflow |
+
 ## 2026-12-03
 
 ### GQC from our fork
