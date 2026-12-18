@@ -3,6 +3,20 @@
 Newest entry first. Each entry says what changed and why. When a tool's version changes, the entry gives the new
 version with a link to its commit; the first entry lists every version in use.
 
+## 2026-12-18
+
+### Haplotype sampling with the head of PR #5112
+
+The sampling vg moves to the head of [PR #5112](https://github.com/vgteam/vg/pull/5112). It reads only the final
+format of the haplotype index, so an index made with `8c884b1e3` is built again. The index now takes 46 min on 48
+threads instead of 15.7 h on 16, and the sampling 18 min on 32 threads instead of 56 min on 16. The sampled
+haplotypes are the same: with HG002's ONT k-mers, the sampled graph is identical to the one from `8c884b1e3` apart
+from one new metadata tag.
+
+| Tool | Version | Used for |
+|---|---|---|
+| vg | [`cafb4c5fd`](https://github.com/vgteam/vg/commit/cafb4c5fd0748df3a92dddc3126653ef581cdf3f), [PR #5112](https://github.com/vgteam/vg/pull/5112) | haplotype index, sampling |
+
 ## 2026-12-15
 
 ### A whole-genome vg call workflow replaces the vg call + shasta2 workflow

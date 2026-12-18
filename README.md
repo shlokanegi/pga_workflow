@@ -31,7 +31,7 @@ reads are placed on the sampled haplotypes rather than on the reference.
 | Step | Version and settings |
 |---|---|
 | Graph | HPRC Minigraph-Cactus graph on CHM13, unclipped (`hprc-oct9-mc-chm13-pgrealign-noclip`), without HG002 |
-| Sampling | vg [`8c884b1e3`](https://github.com/vgteam/vg/commit/8c884b1e3f3ea12aeba36bdd9a88569642b8c9d4) ([PR #5112](https://github.com/vgteam/vg/pull/5112)): `--preset model --num-haplotypes 32 --ignore-homopolymers 8`, with the reads' own k-mers |
+| Sampling | vg [`cafb4c5fd`](https://github.com/vgteam/vg/commit/cafb4c5fd0748df3a92dddc3126653ef581cdf3f) ([PR #5112](https://github.com/vgteam/vg/pull/5112)): `--preset model --num-haplotypes 32 --ignore-homopolymers 8`, with the reads' own k-mers |
 | Mapping | vg [`9dd45124a`](https://github.com/vgteam/vg/commit/9dd45124ad5a846a177e8e21d03101cbadf15d23): Giraffe `--parameter-preset r10` |
 | Calling and assembly | vg [`5e5c070d8`](https://github.com/vgteam/vg/commit/5e5c070d8d28f5fbd9cbdca76c45b797fffdb449) ([PR #5134](https://github.com/vgteam/vg/pull/5134)): `--preset ont --phased --ploidy-preset chm13v2.XY --anchors-min-q 10 --read-consensus --assemble-alleles`, with hifiasm from [our fork](https://github.com/shlokanegi/hifiasm/tree/overlap-cap) |
 
@@ -54,7 +54,7 @@ git clone https://github.com/shlokanegi/pga_workflow.git && cd pga_workflow
 cp config.template.yaml config.yaml                # set the paths; config.yaml stays untracked
 export VG_BUILDS=/path/to/vg-builds
 scripts/build_vg.sh 9dd45124a                      # vg master
-scripts/build_vg.sh 8c884b1e3 5112                 # commits of pull requests: give the PR number
+scripts/build_vg.sh cafb4c5fd 5112                 # commits of pull requests: give the PR number
 scripts/build_vg.sh 5e5c070d8 5134
 mkdir -p logs/slurm_controller
 bash submit_workflow.sh --check                    # dry run: lists the jobs

@@ -53,7 +53,7 @@ VG_VERSIONS = {}   # binary -> the version it reports
 
 def pinned_vg(entry, where):
     """A config vg entry {commit, binary} as (commit, binary), after checking that the binary was built from that
-    commit. `vg version` starts "vg version v1.78.0-849-g8c884b1e3": a release tag, then for a build after it the
+    commit. `vg version` starts "vg version v1.78.0-1274-gcafb4c5fd": a release tag, then for a build after it the
     number of commits since and g<commit>. Folder names carry the commit, cut to 9 characters."""
     commit, binary = str(entry.get("commit") or ""), entry.get("binary") or ""
     if not commit or not binary:

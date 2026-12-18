@@ -25,8 +25,8 @@ vg:
     commit: 9dd45124a
     binary: /path/to/vg-builds/vg_9dd45124a
   sampling:                    # vg haplotypes, from vgteam/vg pull request 5112 until it is merged; then leave this
-    commit: 8c884b1e3          # out to use `main`
-    binary: /path/to/vg-builds/vg_8c884b1e3
+    commit: cafb4c5fd          # out to use `main`
+    binary: /path/to/vg-builds/vg_cafb4c5fd
 
 sampling:
   kmer_length: 29              # of the reads' k-mer counts and the haplotype index
