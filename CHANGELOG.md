@@ -1,43 +1,52 @@
 # Changelog
 
-Newest entry first. Each entry says what changed and why. When a tool's version changes, the entry gives the new
-version with a link to its commit; the first entry lists every version in use.
+What changed in the workflow, newest first. When the version of a tool changes, the entry links the new version.
+The 2026-12-15 entry has the full list of tools.
 
 ## 2026-12-18
 
-### Haplotype sampling with the head of PR #5112
+### Newer vg for haplotype sampling
 
-The sampling vg moves to the head of [PR #5112](https://github.com/vgteam/vg/pull/5112). It reads only the final
-format of the haplotype index, so an index made with `8c884b1e3` is built again. The index now takes 46 min on 48
-threads instead of 15.7 h on 16, and the sampling 18 min on 32 threads instead of 56 min on 16. The sampled
-haplotypes are the same: with HG002's ONT k-mers, the sampled graph is identical to the one from `8c884b1e3` apart
-from one new metadata tag.
+Haplotype sampling now uses the latest commit of [vg PR #5112](https://github.com/vgteam/vg/pull/5112). On HG002
+it picks the same haplotypes as before, and it is much faster. Building the haplotype index takes 46 minutes on 48
+threads, down from 15.7 hours on 16. The sampling takes 18 minutes on 32 threads, down from 56 minutes on 16. An
+index made by the previous version cannot be read by this one, so the workflow builds it again.
 
 | Tool | Version | Used for |
 |---|---|---|
 | vg | [`cafb4c5fd`](https://github.com/vgteam/vg/commit/cafb4c5fd0748df3a92dddc3126653ef581cdf3f), [PR #5112](https://github.com/vgteam/vg/pull/5112) | haplotype index, sampling |
 
+### README and changelog made easier to read
+
+The README now opens with what the workflow does, in five steps, and has a table of the options for ONT, HiFi and
+short reads. The entries of this changelog were reworded in plainer language. Versions and results are unchanged.
+
 ## 2026-12-15
 
-### A whole-genome vg call workflow replaces the vg call + shasta2 workflow
+### New workflow: the assembly now comes from vg call
 
-vg call now assembles the genome itself ([vg PR #5134](https://github.com/vgteam/vg/pull/5134): a consensus of the
-reads where they disagree with the calls, and hifiasm assemblies where the sampled haplotypes cannot explain them),
-so the workflow is rebuilt around it, without shasta2. It also starts earlier: from the pangenome graph rather than
-a finished vg call. It removes the sample from the graph, builds the haplotype index, samples haplotypes with the
-reads' own k-mers, maps the reads to the sampled graph without CHM13, runs vg call, and writes the two called
-haplotypes as FASTA. The vg call + shasta2 workflow is on branch
-[`vg-call-shasta2-version`](https://github.com/shlokanegi/pga_workflow/tree/vg-call-shasta2-version) (tag
-`vg-call-shasta2-final`); the entries below this one describe it and the workflows before it.
+vg call can now assemble the genome by itself ([vg PR #5134](https://github.com/vgteam/vg/pull/5134)). Where the
+reads disagree with the calls it builds a consensus from the reads, and it runs hifiasm on the regions that the
+pangenome haplotypes cannot explain. The workflow was rewritten around this and no longer uses shasta2.
 
-- Every vg build is named by commit in the config, and the workflow checks each binary against its commit.
-  `scripts/build_vg.sh` builds a commit, also one that is only in an open pull request.
-- Several vg calls (other builds, other options) share one sampling and mapping, each in its own folder.
-- ONT, HiFi and short reads.
-- Each step records its settings and where it ran; the workflow stops where the config asks for other settings
-  than existing results were made with.
-- An optional benchmark of each call's VCF against a truth set (Aardvark, truvari).
-- Evaluating the assemblies stays outside the workflow (GQC).
+It also starts earlier than before: from the pangenome graph and the reads, instead of from a finished vg call. It
+removes the sample from the graph, samples the haplotypes that match the reads, maps the reads, runs vg call and
+writes the two haplotypes as FASTA.
+
+What else is new:
+
+- vg versions are set in the config by commit, and the workflow checks that each binary matches.
+  `scripts/build_vg.sh` builds any commit, including one from an open pull request.
+- Several vg calls, with different versions or options, can share one sampling and mapping.
+- ONT, HiFi and short reads are supported.
+- Each step saves the settings it ran with. If a setting changes, the workflow stops instead of quietly reusing
+  the old results.
+- An optional benchmark scores each call against a truth set (Aardvark, truvari).
+- Evaluating the assemblies is still done outside the workflow, with GQC.
+
+The previous workflow (vg call + shasta2) is kept on branch
+[`vg-call-shasta2-version`](https://github.com/shlokanegi/pga_workflow/tree/vg-call-shasta2-version), tag
+`vg-call-shasta2-final`. The entries below describe it and the workflows before it.
 
 | Tool | Version | Used for |
 |---|---|---|
@@ -58,10 +67,11 @@ haplotypes as FASTA. The vg call + shasta2 workflow is on branch
 
 ### GQC from our fork
 
-Evaluation stays outside the workflow. The GQC we evaluate the assemblies with is now our fork, branch
-[`pga-v1.1.2`](https://github.com/shlokanegi/GQC/tree/pga-v1.1.2): GQC v1.1.2 plus the changes our evaluations already used, one commit
-each, and two new ones: every run writes `<assembly>.extendedstats.tsv` (the table of the numbers we compare
-assemblies by), and plots are drawn only with `--plots`.
+We now evaluate the assemblies with our own fork of GQC, branch
+[`pga-v1.1.2`](https://github.com/shlokanegi/GQC/tree/pga-v1.1.2). It is GQC v1.1.2 plus the changes we were
+already using, and two new ones. Every run writes a table with the numbers we compare assemblies by
+(`<assembly>.extendedstats.tsv`), and plots are only drawn when asked for with `--plots`. Evaluation is still done
+outside the workflow.
 
 | Tool | Version | Used for |
 |---|---|---|
@@ -71,12 +81,11 @@ assemblies by), and plots are drawn only with `--plots`.
 
 ### shasta2 from our fork
 
-Our changes to shasta2 are now commits on branch
-[`pga-325b9ac`](https://github.com/shlokanegi/shasta2/tree/pga-325b9ac) of a shasta2 fork, one commit per tested
-part, instead of a patch file here: they are still changing, and the fork keeps every version.
-[PGA_CHANGES.md](https://github.com/shlokanegi/shasta2/blob/pga-325b9ac/PGA_CHANGES.md) there says what each part
-changes and why. `patches/` is removed. The source is unchanged: the fork's commit is 325b9ac plus the former patch,
-file for file, plus that summary.
+Our changes to shasta2 now live on a branch of our shasta2 fork,
+[`pga-325b9ac`](https://github.com/shlokanegi/shasta2/tree/pga-325b9ac), instead of in a patch file here. They are
+still changing, and the fork keeps every version. The code itself is the same as before.
+[PGA_CHANGES.md](https://github.com/shlokanegi/shasta2/blob/pga-325b9ac/PGA_CHANGES.md) in the fork explains what
+each change does and why.
 
 | Tool | Version | Used for |
 |---|---|---|
@@ -84,71 +93,54 @@ file for file, plus that summary.
 
 ### Read-based het (RBH) anchors removed
 
-vg call now does what the RBH step did, so the step and everything that served it are gone:
+vg call now does what the RBH step used to do, so the step is gone, along with its settings, its scripts and abPOA.
 
-- `rbh_modes` and the keys `rbh`, `abpoa_bin` and `vg_anchors_root`; rules `prepare_anchors` and `verify_rbh`;
-  `scripts/rbh/`. The three helpers VNTR pruning took from it are now in `scripts/vntr/common.py`, unchanged.
-- The quality-filter options that worked only with RBH: `sparse_rescue`, `keep_missing_gqn`, `keep_hom` and
-  `desert_rescue`. None is part of PGA cov 10. A config that still sets one, or asks for an RBH mode, stops with
-  an error.
-- The `<rbh mode>` folder level of the results: `anchors/<qual>/`, `asm/<qual>/` and `aln/<qual>/` instead of
-  `anchors/norbh/<qual>/` and so on, funnel files `<qual>__mac<N>.tsv`, and no `rbh_mode` column in `metrics.tsv`
-  and `summary.tsv`. The workflow refuses a run made in the old layout; commit `b2a8ded` is the last that runs it.
-- The quality filter reads the converted (or VNTR-pruned) anchors directly. Its command is otherwise unchanged.
-- abPOA is no longer used.
+- The quality-filter options that only worked with RBH are gone too: `sparse_rescue`, `keep_missing_gqn`,
+  `keep_hom` and `desert_rescue`. None of them is part of PGA cov 10.
+- A config that still sets one of these, or asks for an RBH mode, stops with an error.
+- The results folders no longer have an `<rbh mode>` level. Commit `b2a8ded` is the last one that can continue a
+  run made with the old layout.
 
-### Pin offsets moved in the vg call step
+### Pin offsets are fixed inside the vg call step
 
-vg call (8d3cc33ef) writes each pin as the index of the base before it, while shasta2 places anchors at junctions.
-Until vg call writes junctions itself, the vg call step now runs `scripts/fix_pin_offsets.py --drop-collisions` on
-every call it makes, with read lengths from `vg_call.full_reads_fasta`'s `.fai`. This replaces the manual step
-between the call and the rest of the workflow.
+vg call and shasta2 place anchors slightly differently: vg call gives the base before a junction, and shasta2
+expects the junction itself. Until vg call writes junctions, the workflow shifts the positions right after each
+call it makes. We used to do this by hand. On the first 4.2 million lines of PGA cov 10's call, the output is
+identical to the hand-fixed file.
 
-- It runs only when vg call runs, so calls made before, or made elsewhere and placed in `<vgcall_dir>` (as PGA cov
-  10's was, fixed by hand), are not shifted twice.
-- `fix_pin_offsets: false` on an anchor set skips it, for a vg build that writes junctions itself.
-- `scripts/fix_pin_offsets.py` reads and writes plain or gzipped TSV. On the first 4.2 million lines of PGA cov 10's
-  call its output is identical to the hand-fixed TSV used in production.
-- The whole-genome call's job takes about 30 minutes longer (25 GB for the fix), so the example's
-  `wholegenome_runtime` is now 180 minutes.
-- `submit_workflow.sh` runs Snakemake with `--rerun-triggers mtime`, as our own launchers do: an edit to the
-  workflow no longer reruns finished jobs whose command changed (with Snakemake's default it would redo vg calls).
+- Calls made before this change, or outside the workflow, are not shifted a second time.
+- `fix_pin_offsets: false` on an anchor set skips the step, for a vg build that already writes junctions.
+- The whole-genome call takes about 30 minutes longer.
+- Editing the workflow no longer makes Snakemake redo jobs that have already finished.
 
-### Evaluation removed: the workflow stops at the assemblies
+### The workflow now stops at the assemblies
 
-Assemblies are now evaluated with GQC, which compares them with the truth more precisely than the workflow's own
-scores, and the workflow is meant to assemble any genome, with or without a truth to compare against. So everything
-that needed the HG002 truth is gone; evaluation is a separate, optional step.
+We now evaluate the assemblies with GQC, which compares them with the truth more precisely than the workflow's own
+scores did. The workflow is also meant to assemble any genome, with or without a truth to compare against. So every
+step that needed the HG002 truth was removed, and evaluation became a separate, optional step.
 
-- Removed rules: `align_assembly` (minimap2 to HG002 v1.1, analyzePaf, BAM, lassen), `metrics`, `uncovered_bed`,
-  `error_beds` and their `_pseudo` copies, `anchors_to_ref` (anchors placed on HG002), `contig_censat_csv`
-  (Bandage colours by cenSat), and `summary`.
-- Removed scripts: `alignment_chain.sh`, `metrics/paf_metrics.py`, `metrics/emit_uncovered_bed.py`,
-  `metrics/emit_error_beds.py`, `metrics/clip_censats_from_paf.py`, `aggregate_summary.py`,
-  `anchors_to_ref_bed_for_shasta2.py`, `contig_censat_bandage_csv.py`.
-- Removed keys: `reference`, `fai`, `censat_bed`, `asm_preset`, `minimap2`, `analyze_paf`, `lassen`, `metrics` and
-  their `scripts:` entries. `sample` now only names the sample for `vg call -s`.
-- `rule all` asks for each assembly (`Assembly-Final.fasta`), its `AnchorsFromJson.csv`, the pseudo-assembly's
-  graph without sequences for sets with `--create-pseudo-assembly`, and the anchor funnels.
-- minimap2, lassen and analyzePaf are no longer used.
+- Removed: the alignment of each assembly to HG002, the metrics and summary tables, the BED files of errors and
+  uncovered regions, and the anchors placed on HG002, together with their scripts and settings.
+- minimap2, lassen and analyzePaf are no longer needed.
+- A run now ends with the assemblies (`Assembly-Final.fasta`), their anchor tables and the anchor funnel reports.
 
 ## 2026-11-27: the vg call workflow on master
 
-The workflow that builds anchors with `vg call` replaces the vg-anchors workflow on `master`. The vg-anchors workflow
-as last run (September 2026) is on branch
+Anchors now come from `vg call` instead of vg-anchors, and this workflow replaces the vg-anchors workflow on
+`master`. The vg-anchors workflow, as last run in September 2026, is kept on branch
 [`vg-anchors-version`](https://github.com/shlokanegi/pga_workflow/tree/vg-anchors-version), tag `vg-anchors-final`.
 
 ### Method: PGA cov 10
 
-[`configs/examples/pga_cov10.overlay.yaml`](configs/examples/pga_cov10.overlay.yaml), also the defaults of
-[`config.template.yaml`](config.template.yaml):
+These are the default settings, also in
+[`configs/examples/pga_cov10.overlay.yaml`](https://github.com/shlokanegi/pga_workflow/blob/vg-call-shasta2-version/configs/examples/pga_cov10.overlay.yaml):
 
 - one whole-genome `vg call --read-likelihood --preset ont --phased --ploidy-preset chm13v2.XY --anchors-min-q 10`,
-  pin offsets moved to junctions, split per chromosome;
-- VNTR pruning `interiorH10A20S0`;
-- quality filter GQN ≥ 0.3 and reliability ≥ 8, fill anchors kept; coverage filter ≥ 10 reads;
-- shasta2 325b9ac with `patches/shasta2/325b9ac_bc1kmmpsc2pbx2pssd.diff`, the R10.4.1 pangenome conf and
-  `--min-anchor-graph-edge-coverage-fraction 0.15`.
+  with pin offsets moved to junctions, then split per chromosome
+- VNTR pruning `interiorH10A20S0`
+- a quality filter (GQN ≥ 0.3 and reliability ≥ 8, fill anchors kept) and a coverage filter (at least 10 reads)
+- shasta2 325b9ac with our patch (`patches/shasta2/325b9ac_bc1kmmpsc2pbx2pssd.diff`), the R10.4.1 pangenome conf
+  and `--min-anchor-graph-edge-coverage-fraction 0.15`
 
 ### Tool versions
 
@@ -171,14 +163,14 @@ as last run (September 2026) is on branch
 
 ### Changes
 
-- Anchors come from `vg call --anchors-out` on a haplotype-sampled graph instead of vg-anchors.
-- New steps: whole-genome or per-chromosome vg call, split per chromosome, reads per chromosome, VNTR pruning,
-  quality and coverage filters on vg call's site annotations, optional read-based het (RBH) anchors.
-- Every assembly is aligned to HG002 Q100 v1.1 and scored inside the workflow; `summary.tsv` has one row per
-  assembly.
-- The scripts the workflow runs are bundled in `scripts/`.
-- Site paths live in an untracked `config.yaml`, made from `config.template.yaml`. New keys: `tmp_dir` (scratch
-  when `$TMPDIR` is unset) and `partitions` (your cluster's partition names).
-- `submit_workflow.sh` takes overlays as arguments, `TARGETS=` for single files, and `--check` for a dry run.
-- The source of the shasta2 build (`patches/shasta2/`) and of the anchor-conversion image (`containers/`) are
-  included.
+- Anchors come from `vg call --anchors-out` on a haplotype-sampled graph instead of from vg-anchors.
+- New steps: the vg call itself (whole genome or per chromosome), VNTR pruning, quality and coverage filters on the
+  anchors, and optional read-based het (RBH) anchors.
+- Every assembly is aligned to HG002 Q100 v1.1 and scored inside the workflow, with one row per assembly in
+  `summary.tsv`.
+- The scripts the workflow runs are included in `scripts/`.
+- Paths that are specific to your site go in an untracked `config.yaml`, made from `config.template.yaml`. Two new
+  settings: `tmp_dir` for scratch space and `partitions` for your cluster's partition names.
+- `submit_workflow.sh` takes extra config files as arguments, `TARGETS=` for single files and `--check` for a dry
+  run.
+- The source of the shasta2 patch and of the anchor-conversion container are included.
