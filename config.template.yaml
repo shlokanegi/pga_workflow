@@ -28,8 +28,8 @@ vg:
     commit: cafb4c5fd          # out to use `main`
     binary: /path/to/vg-builds/vg_cafb4c5fd
   index:                       # the Giraffe indexes: `main` with a faster k-mer count for the minimizers, until
-    commit: df076ef77          # that is in vg (scripts/build_vg.sh df076ef77 shlokanegi/vg); leave this out to
-    binary: /path/to/vg-builds/vg_df076ef77    # build them with `main` (same indexes, 41 min instead of 18)
+    commit: 80b329d0d          # that is in vg (scripts/build_vg.sh 80b329d0d shlokanegi/vg); leave this out to
+    binary: /path/to/vg-builds/vg_80b329d0d    # build them with `main` (same indexes, 41 min instead of 17)
 
 sampling:
   kmer_length: 29              # of the reads' k-mer counts and the haplotype index

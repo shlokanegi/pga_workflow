@@ -3,6 +3,19 @@
 What changed in the workflow, newest first. When the version of a tool changes, the entry links the new version.
 The 2026-12-15 entry has the full list of tools.
 
+## 2026-12-22
+
+### Giraffe indexes: a second change to the k-mer count
+
+The vg that builds the Giraffe indexes (`vg.index`) moves to a commit with a second change to the k-mer count: once a
+k-mer is known to be frequent, its further hits are no longer recorded. The step takes 17 minutes instead of 18 on 16
+threads (14 instead of 18 on 64), and the indexes are the same: on HG002 the new index has the same minimizers at the
+same positions, and the first 20,000 reads map exactly as before.
+
+| Tool | Version | Used for |
+|---|---|---|
+| vg | [`80b329d0d`](https://github.com/shlokanegi/vg/commit/80b329d0da5585b9fdbc574e1cfd859cda9fd0d6): `9dd45124a` with the faster k-mer count | Giraffe indexes |
+
 ## 2026-12-21
 
 ### Giraffe indexes built faster and in less memory

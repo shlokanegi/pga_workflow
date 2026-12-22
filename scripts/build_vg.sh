@@ -6,7 +6,7 @@
 #   scripts/build_vg.sh <commit> [<pull request> | <fork>]
 #   scripts/build_vg.sh 9dd45124a                  # a commit of vg master, or a release tag such as v1.78.0
 #   scripts/build_vg.sh cafb4c5fd 5112             # a commit of vgteam/vg pull request 5112
-#   scripts/build_vg.sh df076ef77 shlokanegi/vg    # a commit on a branch of the GitHub fork shlokanegi/vg
+#   scripts/build_vg.sh 80b329d0d shlokanegi/vg    # a commit on a branch of the GitHub fork shlokanegi/vg
 #
 # Give the pull request for a commit that is only in an open pull request: its commits are fetched from
 # vgteam/vg (refs/pull/<n>/head), whichever fork they were pushed from. A full 40-character commit is also fetched
