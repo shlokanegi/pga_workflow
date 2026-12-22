@@ -86,7 +86,8 @@ tools:
   truvari: truvari             # benchmark only
   mafft: mafft                 # benchmark only (truvari refine)
 
-tmp_dir: /tmp                  # node-local scratch, at least 150 GB free: vg call copies the alignments (70 GB) here
+tmp_dir: /tmp                  # node-local scratch, at least 150 GB free: vg call copies the alignments (70 GB) here,
+                               # and the sort keeps its batches here (60 GB)
 
 # SLURM partitions for jobs of up to 1 hour, up to 12 hours, and longer.
 partitions:

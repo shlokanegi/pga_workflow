@@ -17,6 +17,11 @@ lets all threads write. The step takes 18 minutes and 88 GB, down from 44 minute
 |---|---|---|
 | vg | [`df076ef77`](https://github.com/shlokanegi/vg/commit/df076ef77e5cc785cb6a4ba09bfff37dedbf99fb): `9dd45124a` with the faster k-mer count | Giraffe indexes |
 
+### Alignments sorted in less memory
+
+The sort now works through small batches of reads kept in `tmp_dir` (about 60 GB), instead of holding nearly all of
+them in memory. It takes 31 minutes and 19 GB, down from 46 minutes and 162 GB.
+
 ## 2026-12-18
 
 ### Newer vg for haplotype sampling

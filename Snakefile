@@ -147,7 +147,7 @@ RESOURCES = {
     "remove_reference":  (4, 70, 1),
     "giraffe_index":     (16, 120, 2),
     "giraffe":           (64, 100, 6),
-    "sort_gaf":          (32, 210, 3),
+    "sort_gaf":          (16, 26, 2),
     "vg_call":           (64, 260, 10),
     "assembly":          (8, 250, 2),
     "benchmark_reference": (1, 8, 1),
@@ -538,7 +538,9 @@ rule giraffe:
 
 
 rule sort_gaf:
-    """The alignments sorted by node, compressed and indexed, so that vg call can fetch each site's reads."""
+    """The alignments sorted by node, compressed and indexed, so that vg call can fetch each site's reads. gamsort
+    sorts batches of 50,000 reads, 8 at a time, into files in tmp_dir and then merges them, keeping reads that tie in
+    input order (-S). Its default batches of a million reads held nearly all the alignments in memory at once."""
     output:
         gaf = GAF,
         tbi = GAF + ".tbi",
@@ -551,8 +553,11 @@ rule sort_gaf:
         r"""
         set -o pipefail
         {HOST} > {log}
-        {VG_MAIN} gamsort -G -p -t {threads} {input} 2>> {log} | {T[bgzip]} -@ {threads} > {output.gaf}
-        {T[tabix]} -p gaf {output.gaf} >> {log} 2>&1
+        tmp=$(mkdir -p {TMP} && mktemp -d {TMP}/pga_sort_gaf.XXXXXX); trap 'rm -rf "$tmp"' EXIT
+        export TMPDIR="$tmp"
+        {T[bgzip]} -dc -@ 8 {input} | {VG_MAIN} gamsort -G -p -t 8 -c 50000 -m 128 -S - 2>> {log} \
+            | {T[bgzip]} -@ 8 > {output.gaf}
+        {T[tabix]} -@ 8 -p gaf {output.gaf} >> {log} 2>&1
         """
 
 
