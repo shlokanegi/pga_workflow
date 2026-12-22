@@ -83,6 +83,8 @@ T = {**{t: t for t in ("samtools", "bgzip", "tabix", "bcftools", "kmc", "aardvar
 
 MAIN, VG_MAIN = pinned_vg(need("vg", "main"), "vg.main")
 SAMPLING, VG_SAMPLING = pinned_vg(config["vg"].get("sampling") or config["vg"]["main"], "vg.sampling")
+# The Giraffe indexes can come from another build than `main`: the same indexes, built faster.
+_, VG_INDEX = pinned_vg(config["vg"].get("index") or config["vg"]["main"], "vg.index")
 
 GRAPH = folder_name(need("graph", "name"), "graph.name")
 GRAPH_GBZ = need("graph", "gbz")
@@ -107,7 +109,10 @@ if READ_TYPE == "short" and (len(READ_PATHS) != 2 or FROM_BAM):
     raise WorkflowError("config: reads.path: short reads are two FASTQs, [R1, R2]")
 if READ_TYPE != "short" and len(READ_PATHS) != 1:
     raise WorkflowError(f"config: reads.path: {READ_TYPE} reads are one FASTQ or BAM")
-INDEX_KIND, AUTOINDEX = ("shortread", "sr-giraffe") if READ_TYPE == "short" else ("longread", "lr-giraffe")
+# Giraffe's minimizers as vg autoindex makes them for this read type (sr-giraffe / lr-giraffe). For long reads the
+# frequent k-mers are counted one middle base at a time (--save-memory): one quarter of the memory, same index.
+INDEX_KIND, MINIMIZERS = ("shortread", "-k 29 -w 11") if READ_TYPE == "short" else \
+    ("longread", "-k 31 -w 50 -W --save-memory")
 
 # Results. Each folder filled by a pinned vg carries its commit, so the results of two builds never mix.
 GDIR = f"results/graphs/{GRAPH}"
@@ -140,7 +145,7 @@ RESOURCES = {
     "count_kmers":       (32, 150, 2),
     "sample_haplotypes": (16, 200, 3),
     "remove_reference":  (4, 70, 1),
-    "giraffe_index":     (32, 300, 4),
+    "giraffe_index":     (16, 120, 2),
     "giraffe":           (64, 100, 6),
     "sort_gaf":          (32, 210, 3),
     "vg_call":           (64, 260, 10),
@@ -476,20 +481,25 @@ rule remove_reference:
 rule giraffe_index:
     """Giraffe's indexes of the graph without the reference (long-read or short-read ones, by the read type):
     distance index, minimizers and zipcodes. They describe the graph the reads are mapped to, so they are made after
-    the reference is removed."""
+    the reference is removed. The same indexes as vg autoindex makes, built as two commands so that the minimizers
+    can count frequent k-mers in less memory. Built by config vg.index where given, else by vg.main."""
     output:
         dist = f"{MDIR}/noref.dist",
         minimizers = f"{MDIR}/noref.{INDEX_KIND}.withzip.min",
         zipcodes = f"{MDIR}/noref.{INDEX_KIND}.zipcodes",
     input: f"{MDIR}/noref.gbz"
-    params: target_mem = lambda wc, resources: f"{max(4, resources.mem_mb // 1000 - 30)}G"
     log: f"{MDIR}/logs/giraffe_index.log"
     benchmark: f"{MDIR}/logs/giraffe_index.benchmark.tsv"
     threads: THREADS["giraffe_index"]
     resources: **SLURM["giraffe_index"]
     shell:
-        "{HOST} > {log}; {VG_MAIN} autoindex -w {AUTOINDEX} -G {input} -t {threads} -M {params.target_mem} "
-        "-p {MDIR}/noref >> {log} 2>&1"
+        r"""
+        {HOST} > {log}
+        {VG_INDEX} version | sed -n 1p >> {log}
+        {VG_INDEX} index -p -t {threads} -j {output.dist} {input} >> {log} 2>&1
+        {VG_INDEX} minimizer -p -t {threads} {MINIMIZERS} -d {output.dist} -z {output.zipcodes} \
+            -o {output.minimizers} {input} >> {log} 2>&1
+        """
 
 
 rule giraffe:

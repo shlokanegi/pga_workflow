@@ -3,6 +3,20 @@
 What changed in the workflow, newest first. When the version of a tool changes, the entry links the new version.
 The 2026-12-15 entry has the full list of tools.
 
+## 2026-12-21
+
+### Giraffe indexes built faster and in less memory
+
+The Giraffe indexes are the same as before, but they are now built as two commands instead of `vg autoindex`, so
+that the long-read minimizers can count their frequent k-mers in a quarter of the memory. In vg that count lets one
+thread write at a time. A new, optional config entry, `vg.index`, names a vg for this step, and ours has a change that
+lets all threads write. The step takes 18 minutes and 88 GB, down from 44 minutes and 154 GB (41 minutes without
+`vg.index`), and the first 20,000 HG002 reads map exactly as with the old indexes.
+
+| Tool | Version | Used for |
+|---|---|---|
+| vg | [`df076ef77`](https://github.com/shlokanegi/vg/commit/df076ef77e5cc785cb6a4ba09bfff37dedbf99fb): `9dd45124a` with the faster k-mer count | Giraffe indexes |
+
 ## 2026-12-18
 
 ### Newer vg for haplotype sampling

@@ -34,11 +34,12 @@ PacBio HiFi and short reads can be used too, but the hifiasm step only runs with
 ```bash
 git clone https://github.com/shlokanegi/pga_workflow.git && cd pga_workflow
 
-# build the three vg versions the workflow uses
-# (a commit from an open pull request also needs the pull request's number)
+# build the vg versions the workflow uses
+# (a commit from an open pull request also needs the pull request's number, one on a fork the fork's name)
 export VG_BUILDS=/path/to/vg-builds
 scripts/build_vg.sh 9dd45124a
 scripts/build_vg.sh cafb4c5fd 5112
+scripts/build_vg.sh df076ef77 shlokanegi/vg
 scripts/build_vg.sh 5e5c070d8 5134
 
 # say where your reads, graph and tools are
@@ -109,6 +110,7 @@ per-chromosome FASTA files. Its README explains how to run it.
 |---|---|
 | Pangenome | HPRC Minigraph-Cactus graph on CHM13, unclipped (`hprc-oct9-mc-chm13-pgrealign-noclip`), with HG002 removed |
 | Haplotype sampling | vg [`cafb4c5fd`](https://github.com/vgteam/vg/commit/cafb4c5fd0748df3a92dddc3126653ef581cdf3f), from [PR #5112](https://github.com/vgteam/vg/pull/5112) |
+| Giraffe indexes | vg [`df076ef77`](https://github.com/shlokanegi/vg/commit/df076ef77e5cc785cb6a4ba09bfff37dedbf99fb): `9dd45124a` with a faster k-mer count, same indexes |
 | Mapping | vg Giraffe [`9dd45124a`](https://github.com/vgteam/vg/commit/9dd45124ad5a846a177e8e21d03101cbadf15d23) |
 | Calling and assembly | vg call [`5e5c070d8`](https://github.com/vgteam/vg/commit/5e5c070d8d28f5fbd9cbdca76c45b797fffdb449), from [PR #5134](https://github.com/vgteam/vg/pull/5134), with hifiasm from [our fork](https://github.com/shlokanegi/hifiasm/tree/overlap-cap) |
 
