@@ -20,7 +20,7 @@ PacBio HiFi and short reads can be used too, but the hifiasm step only runs with
 
 ## Requirements
 
-- Linux and a SLURM cluster
+- Linux and a SLURM cluster whose nodes have AVX2 (nearly every x86 server of the last ten years)
 - Snakemake 7 (Snakemake 8 is not supported yet)
 - vg, built with `scripts/build_vg.sh` at the commits listed [below](#versions-and-settings). This needs
   [vg's build dependencies](https://github.com/vgteam/vg#linux-install-dependencies).
@@ -40,7 +40,7 @@ export VG_BUILDS=/path/to/vg-builds
 scripts/build_vg.sh 9dd45124a
 scripts/build_vg.sh cafb4c5fd 5112
 scripts/build_vg.sh 80b329d0d shlokanegi/vg
-scripts/build_vg.sh 5e5c070d8 5134
+scripts/build_vg.sh 58019bb36 5134
 
 # say where your reads, graph and tools are
 cp config.template.yaml config.yaml
@@ -112,7 +112,7 @@ per-chromosome FASTA files. Its README explains how to run it.
 | Haplotype sampling | vg [`cafb4c5fd`](https://github.com/vgteam/vg/commit/cafb4c5fd0748df3a92dddc3126653ef581cdf3f), from [PR #5112](https://github.com/vgteam/vg/pull/5112) |
 | Giraffe indexes | vg [`80b329d0d`](https://github.com/shlokanegi/vg/commit/80b329d0da5585b9fdbc574e1cfd859cda9fd0d6): `9dd45124a` with a faster k-mer count, same indexes |
 | Mapping | vg Giraffe [`9dd45124a`](https://github.com/vgteam/vg/commit/9dd45124ad5a846a177e8e21d03101cbadf15d23) |
-| Calling and assembly | vg call [`5e5c070d8`](https://github.com/vgteam/vg/commit/5e5c070d8d28f5fbd9cbdca76c45b797fffdb449), from [PR #5134](https://github.com/vgteam/vg/pull/5134), with hifiasm from [our fork](https://github.com/shlokanegi/hifiasm/tree/overlap-cap) |
+| Calling and assembly | vg call [`58019bb36`](https://github.com/vgteam/vg/commit/58019bb36c66e77ecdfdf0936f3330bdf97f69c7), from [PR #5134](https://github.com/vgteam/vg/pull/5134), with hifiasm from [our fork](https://github.com/shlokanegi/hifiasm/tree/overlap-cap) |
 
 The options depend on the read type. ONT is the one we run and benchmark with this workflow.
 

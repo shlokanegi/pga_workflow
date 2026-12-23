@@ -5,6 +5,24 @@ The 2026-12-15 entry has the full list of tools.
 
 ## 2026-12-22
 
+### The assembly comes straight from vg call
+
+vg call now writes the two haplotypes as FASTA itself (`--fasta-out`). Until now the workflow read them back from the
+graph that vg call writes, which took 16 to 20 minutes and about 170 GB. What is left of that step is to rename the
+sequences and split them by chromosome, which takes about 4 minutes and less than 1 GB. For the same call, the assembly
+is the same as before. The graph (`--graph-out`) is now an optional output.
+
+The option needs a newer vg call, so the call moves to a later commit of
+[PR #5134](https://github.com/vgteam/vg/pull/5134). That version builds the read consensus with plegma, so its calls
+and assemblies can differ a little from the previous version's, and it needs nodes with AVX2.
+
+In a config made before this change, set the call's new `commit` and `binary`, and add `--fasta-out: called.fa.gz` to
+its `outputs`. A call without that output makes no assembly.
+
+| Tool | Version | Used for |
+|---|---|---|
+| vg | [`58019bb36`](https://github.com/vgteam/vg/commit/58019bb36c66e77ecdfdf0936f3330bdf97f69c7), [PR #5134](https://github.com/vgteam/vg/pull/5134) | vg call and its assemblies |
+
 ### Giraffe indexes: a second change to the k-mer count
 
 The vg that builds the Giraffe indexes (`vg.index`) moves to a commit with a second change to the k-mer count: once a

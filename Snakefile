@@ -3,7 +3,7 @@
 #   pangenome graph ─► panel graph (the sample removed) ─► haplotype index ─┐
 #   reads ─► k-mer counts ───────────────────────────────────────────────────┴─► sampled graph
 #   sampled graph ─► the same without the reference ─► Giraffe indexes ─► Giraffe ─► sorted alignments
-#   sampled graph + alignments ─► vg call ─► VCF, and a graph holding the two called haplotypes ─► assembly
+#   sampled graph + alignments ─► vg call ─► VCF, and the two called haplotypes ─► assembly
 #   TARGETS=benchmark (rules/benchmark.smk): each call's VCF against a truth set
 #
 # Settings: config.yaml (config.template.yaml describes every key). Launch: submit_workflow.sh.
@@ -149,7 +149,7 @@ RESOURCES = {
     "giraffe":           (64, 100, 6),
     "sort_gaf":          (16, 26, 2),
     "vg_call":           (64, 260, 10),
-    "assembly":          (8, 250, 2),
+    "assembly":          (4, 4, 1),
     "benchmark_reference": (1, 8, 1),
     "split_calls":       (4, 4, 1),
     "aardvark":          (16, 16, 1),
@@ -172,7 +172,7 @@ SLURM = {r: slurm(r)[1] for r in RESOURCES}
 
 # ---- vg calls -----------------------------------------------------------------------------------
 
-COMPRESSED = ("--graph-out", "--gaf-out")   # vg call outputs it writes compressed itself
+COMPRESSED = ("--graph-out", "--gaf-out", "--fasta-out")   # vg call outputs it writes compressed itself
 
 CALLS = {}   # folder name -> the call's settings
 for i, c in enumerate(need("calls")):
@@ -189,6 +189,11 @@ for i, c in enumerate(need("calls")):
         outputs[str(option)] = folder_name(name, f"{where}.outputs.{option}")
     if not outputs.get("--graph-out", ".gz").endswith(".gz") and "--graph-out-uncompressed" not in args:
         raise WorkflowError(f"config: {where}.outputs: vg call writes --graph-out compressed; name it graph.gfa.gz")
+    if not outputs.get("--fasta-out", ".gz").endswith(".gz"):
+        raise WorkflowError(f"config: {where}.outputs: vg call compresses --fasta-out only if its name ends in .gz; "
+                            "name it called.fa.gz")
+    if "--graph-out" in outputs and "--fasta-out" not in outputs:
+        logger.info(f"{call}: no assembly will be made, as {where}.outputs has no --fasta-out")
     hifiasm = os.path.abspath(c["hifiasm"]) if c.get("hifiasm") else ""
     if hifiasm and not os.access(hifiasm, os.X_OK):
         raise WorkflowError(f"config: {where}.hifiasm = {hifiasm}: not an executable file")
@@ -263,9 +268,9 @@ GRAPH_RECORD = f"{GDIR}/graph.settings.json"
 # ---- targets ------------------------------------------------------------------------------------
 
 def call_results(call):
-    """A call's VCF, and its assembly when the call writes the graph."""
+    """A call's VCF, and its assembly when the call writes the called haplotypes (--fasta-out)."""
     d = CDIR.format(call=call)
-    return [f"{d}/calls.vcf.gz"] + ([f"{d}/assembly.fa"] if "--graph-out" in CALLS[call]["outputs"] else [])
+    return [f"{d}/calls.vcf.gz"] + ([f"{d}/assembly.fa"] if "--fasta-out" in CALLS[call]["outputs"] else [])
 
 
 localrules: all, graph, alignments, benchmark
@@ -626,12 +631,11 @@ rule vg_call:
 
 
 rule assembly:
-    """The assembly: the two called haplotypes as FASTA, read from the graph vg call writes (--graph-out), where they
-    are the paths of sample <sample>.vgcall. The graph's other walks are dropped first, vg gbwt turns the rest into
-    a GBZ, and vg paths spells the paths. Each haplotype of a chromosome comes in one or more pieces, named
-    <sample>_vgcall_hap<1|2>_<chromosome>_ps<phase block>, without the '#' and '.' some tools split names on.
-    assembly.by_chrom/ holds the same sequences, one file per chromosome. The graph is not a declared output of
-    vg_call (calls choose their outputs), so this step waits on the call's VCF, which is made last."""
+    """The assembly: the two called haplotypes, from the FASTA vg call writes (--fasta-out). Each haplotype of a
+    chromosome comes in one or more pieces. vg call names them <sample>.vgcall#<1|2>#<chromosome>#<phase block>; here
+    they become <sample>_vgcall_hap<1|2>_<chromosome>_ps<phase block>, without the '#' and '.' some tools split names
+    on. assembly.by_chrom/ holds the same sequences, one file per chromosome. vg call's FASTA is not a declared output
+    of vg_call (calls choose their outputs), so this step waits on the call's VCF, which is made last."""
     output:
         fa = CDIR + "/assembly.fa",
         fai = CDIR + "/assembly.fa.fai",
@@ -639,8 +643,7 @@ rule assembly:
         summary = CDIR + "/assembly.summary.tsv",
     input: CDIR + "/calls.vcf.gz"
     params:
-        vg = lambda wc: CALLS[wc.call]["binary"],
-        gfa = lambda wc: f"{CDIR.format(call=wc.call)}/{CALLS[wc.call]['outputs']['--graph-out']}",
+        called = lambda wc: f"{CDIR.format(call=wc.call)}/{CALLS[wc.call]['outputs']['--fasta-out']}",
     log: CDIR + "/logs/assembly.log"
     benchmark: CDIR + "/logs/assembly.benchmark.tsv"
     threads: THREADS["assembly"]
@@ -649,11 +652,8 @@ rule assembly:
         r"""
         set -o pipefail
         {HOST} > {log}
-        tmp=$(mkdir -p {TMP} && mktemp -d {TMP}/pga_assembly.XXXXXX); trap 'rm -rf "$tmp"' EXIT
-        zcat -f {params.gfa} | awk -F'\t' '$1 != "W" || $2 == "{SAMPLE}.vgcall"' > "$tmp/called.gfa"
-        {params.vg} gbwt -p -G "$tmp/called.gfa" --max-node 0 --gbz-format --num-jobs 4 -g "$tmp/called.gbz" >> {log} 2>&1
         rm -rf {output.by_chrom}; mkdir -p {output.by_chrom}
-        {params.vg} paths -x "$tmp/called.gbz" -F -S {SAMPLE}.vgcall 2>> {log} | awk -v dir={output.by_chrom} '
+        {T[bgzip]} -dc -@ {threads} {params.called} 2>> {log} | awk -v dir={output.by_chrom} '
             /^>/ {{ split(substr($0, 2), p, "#"); gsub(/\./, "_", p[1])
                    $0 = ">" p[1] "_hap" p[2] "_" p[3] (p[4] == "" ? "" : "_ps" p[4]); out = dir "/" p[3] ".fa" }}
             {{ print; print > out }}' > {output.fa}

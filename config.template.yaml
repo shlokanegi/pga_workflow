@@ -46,8 +46,8 @@ giraffe:
 # the steps before the call are shared.
 calls:
   - vg:                        # vgteam/vg pull request 5134
-      commit: 5e5c070d8
-      binary: /path/to/vg-builds/vg_5e5c070d8
+      commit: 58019bb36
+      binary: /path/to/vg-builds/vg_58019bb36
     label: ""                  # optional: tells apart two calls made with the same vg
     # --preset ont for ONT, --preset hifi for HiFi, none for short reads; --assemble-alleles needs --preset ont.
     # --ploidy-preset: chm13v2.XY for a male sample, chm13v2.XX for a female one.
@@ -56,7 +56,8 @@ calls:
     args: "--preset ont --phased --ploidy-preset chm13v2.XY --anchors-min-q 10 --read-consensus --assemble-alleles"
     outputs:                   # vg call's outputs besides the VCF: the option, and the file name in the call's folder
                                # (files vg call writes as plain text are compressed afterwards: <name>.gz)
-      --graph-out: graph.gfa.gz          # the graph with the two called haplotypes; the assembly is read from it
+      --fasta-out: called.fa.gz          # the two called haplotypes, which the assembly is made from
+      --graph-out: graph.gfa.gz          # optional: the graph with the two called haplotypes as paths
       --mosaic-out: mosaic.tsv
       --anchors-out: anchors.tsv
     hifiasm: /path/to/hifiasm  # run by --assemble-alleles
