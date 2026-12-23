@@ -120,10 +120,11 @@ The options depend on the read type. ONT is the one we run and benchmark with th
 |---|---|---|---|
 | Haplotype sampling (`vg haplotypes`) | `--preset model --num-haplotypes 32 --ignore-homopolymers 8` | `--preset model --num-haplotypes 32` | `--preset model --num-haplotypes 32` |
 | Mapping (`vg giraffe`) | `--parameter-preset r10` | `--parameter-preset hifi` | `--parameter-preset default` |
-| Calling (`vg call`) | `--preset ont --phased --ploidy-preset chm13v2.XY --anchors-min-q 10 --read-consensus --assemble-alleles` | `--preset hifi --phased --ploidy-preset chm13v2.XY` | `--phased --ploidy-preset chm13v2.XY` |
+| Calling (`vg call`) | `--preset ont --phased --ploidy-preset chm13v2.XY --anchors-min-q 10 --read-consensus --assemble-alleles --assemble-no-realign` | `--preset hifi --phased --ploidy-preset chm13v2.XY` | `--phased --ploidy-preset chm13v2.XY` |
 
 `--ploidy-preset chm13v2.XY` is for a male sample; use `chm13v2.XX` for a female one. `--assemble-alleles` is the
-hifiasm step, and it needs `--preset ont`. All of these are set in `config.yaml`, and
+hifiasm step, and it needs `--preset ont`. With `--assemble-no-realign`, vg call uses what hifiasm assembled as it is,
+without mapping the reads to it again, which saves time. All of these are set in `config.yaml`, and
 [config.template.yaml](config.template.yaml) comes with the ONT values. [CHANGELOG.md](CHANGELOG.md) lists the
 version of every tool.
 

@@ -148,7 +148,8 @@ RESOURCES = {
     "giraffe_index":     (16, 120, 2),
     "giraffe":           (64, 100, 6),
     "sort_gaf":          (16, 26, 2),
-    "vg_call":           (64, 260, 10),
+    "call_distance":     (8, 125, 1),
+    "vg_call":           (64, 160, 10),
     "assembly":          (4, 4, 1),
     "benchmark_reference": (1, 8, 1),
     "split_calls":       (4, 4, 1),
@@ -199,6 +200,9 @@ for i, c in enumerate(need("calls")):
         raise WorkflowError(f"config: {where}.hifiasm = {hifiasm}: not an executable file")
     if "--assemble-alleles" in args and not hifiasm:
         raise WorkflowError(f"config: {where}: --assemble-alleles runs hifiasm; set {where}.hifiasm")
+    if "--assemble-no-realign" in args and "--gaf-out" in outputs:
+        raise WorkflowError(f"config: {where}: vg call cannot write --gaf-out with --assemble-no-realign, as that "
+                            "output holds the reads aligned to the assembled alleles; leave one of the two out")
     threads, resources = slurm("vg_call", c.get("resources"))
     CALLS[call] = dict(binary=binary, args=args, outputs=outputs, hifiasm=hifiasm,
                        paths=[str(p) for p in c.get("paths") or []], threads=threads, resources=resources)
@@ -568,17 +572,36 @@ rule sort_gaf:
 
 # ---- 4. vg call and the assembly ----------------------------------------------------------------
 
+rule call_distance:
+    """The sampled graph's distance index, for vg call: it takes the graph's sites (snarls) from the index instead
+    of finding them itself, which needs about 30 GB less memory. -P weights the ends of the reference paths, as vg
+    call does when it finds the sites, so the sites are the same; Giraffe's index is of the graph without the
+    reference and has no such weights. Built by the call's own vg, and removed once the call is done."""
+    output: temp(CDIR + "/sampled.dist")
+    input: f"{SDIR}/sampled.gbz"
+    params: vg = lambda wc: CALLS[wc.call]["binary"]
+    log: CDIR + "/logs/call_distance.log"
+    benchmark: CDIR + "/logs/call_distance.benchmark.tsv"
+    threads: THREADS["call_distance"]
+    resources: **SLURM["call_distance"]
+    shell:
+        "{HOST} > {log}; {params.vg} version | sed -n 1p >> {log}; "
+        "{params.vg} index -p -t {threads} -P {REF} -j {output} {input} >> {log} 2>&1"
+
+
 rule vg_call:
     """vg call on the sampled graph (with the reference) and the alignments: the phased VCF, sorted and indexed, and
-    the call's other outputs (config calls[].outputs); those vg call writes as plain text are compressed. A
-    whole-genome call reads most of the alignments through their index, which is much faster from local disk than
-    from shared storage, so they are first copied to tmp_dir; a call on a few paths reads them in place."""
+    the call's other outputs (config calls[].outputs); those vg call writes as plain text are compressed. The graph's
+    sites come from the distance index (--dist-name). A whole-genome call reads most of the alignments through their
+    index, which is much faster from local disk than from shared storage, so they are first copied to tmp_dir; a call
+    on a few paths reads them in place."""
     output:
         vcf = CDIR + "/calls.vcf.gz",
         tbi = CDIR + "/calls.vcf.gz.tbi",
         settings = CDIR + "/settings.json",
     input:
         gbz = f"{SDIR}/sampled.gbz",
+        dist = CDIR + "/sampled.dist",
         gaf = GAF,
         tbi = GAF + ".tbi",
     params:
@@ -621,7 +644,8 @@ rule vg_call:
             cp {input.gaf} "$tmp/reads.gaf.gz"; cp {input.tbi} "$tmp/reads.gaf.gz.tbi"; gaf="$tmp/reads.gaf.gz"
         fi
         {params.vg} call {input.gbz} {params.on} -s {SAMPLE} -t {threads} --progress --read-likelihood \
-            --gaf-reads "$gaf" --gaf-index "$gaf.tbi" {params.args} {params.outputs} > "$tmp/calls.vcf" 2>> {log}
+            --dist-name {input.dist} --gaf-reads "$gaf" --gaf-index "$gaf.tbi" {params.args} {params.outputs} \
+            > "$tmp/calls.vcf" 2>> {log}
         # vg call writes the contigs out of order.
         {T[bcftools]} sort -m 8G -T "$tmp/sort.XXXXXX" -Oz -o {output.vcf} "$tmp/calls.vcf" >> {log} 2>&1
         {T[tabix]} -p vcf {output.vcf}

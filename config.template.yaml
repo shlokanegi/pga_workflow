@@ -50,10 +50,12 @@ calls:
       binary: /path/to/vg-builds/vg_58019bb36
     label: ""                  # optional: tells apart two calls made with the same vg
     # --preset ont for ONT, --preset hifi for HiFi, none for short reads; --assemble-alleles needs --preset ont.
+    # --assemble-no-realign, also with --preset ont only: an assembled site is called as its assembly, without mapping
+    # the reads to it again (about 10% less time; those records have no AD, GQ or GL, and --gaf-out cannot be written).
     # --ploidy-preset: chm13v2.XY for a male sample, chm13v2.XX for a female one.
     # --anchors-out and --anchors-min-q are left from the vg call + shasta2 method. --anchors-out also changes some
     # calls, so they stay until a run without them has been checked.
-    args: "--preset ont --phased --ploidy-preset chm13v2.XY --anchors-min-q 10 --read-consensus --assemble-alleles"
+    args: "--preset ont --phased --ploidy-preset chm13v2.XY --anchors-min-q 10 --read-consensus --assemble-alleles --assemble-no-realign"
     outputs:                   # vg call's outputs besides the VCF: the option, and the file name in the call's folder
                                # (files vg call writes as plain text are compressed afterwards: <name>.gz)
       --fasta-out: called.fa.gz          # the two called haplotypes, which the assembly is made from

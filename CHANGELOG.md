@@ -5,6 +5,21 @@ The 2026-12-15 entry has the full list of tools.
 
 ## 2026-12-22
 
+### vg call in less memory and time
+
+The call now runs with two more options.
+
+- `--dist-name`: vg call takes the graph's sites from a distance index instead of finding them itself, which needs
+  about 30 GB less memory and gives the same calls. A new step builds that index from the sampled graph with the
+  call's vg (4 minutes, 96 GB) and removes it after the call. There is nothing to set in the config, but the call's
+  vg must have the option: [PR #5134](https://github.com/vgteam/vg/pull/5134) from 2026-12-17 on.
+- `--assemble-no-realign`: vg call no longer maps the reads again to what hifiasm assembled, and calls each assembled
+  site as its assembly. A whole-genome call takes about 10% less time. The calls at those sites can change, and their
+  records have no AD, GQ or GL. In a config made before this change, add the option to the call's `args`.
+
+With both, a whole-genome call of HG002 took 2.8 hours and 112 GB (measured at `35bbc2dde`), so the vg call job now
+asks for 160 GB instead of 260.
+
 ### The assembly comes straight from vg call
 
 vg call now writes the two haplotypes as FASTA itself (`--fasta-out`). Until now the workflow read them back from the
