@@ -13,10 +13,10 @@
 #   TARGETS=alignments sbatch submit_workflow.sh            # everything up to the sorted alignments
 #   TARGETS="all benchmark" sbatch submit_workflow.sh       # the assemblies, and each call's benchmark
 #
-# The controller needs little CPU or memory but must outlive the last job (the haplotype index alone takes most of a
-# day), so queue it where multi-day jobs are allowed; `sbatch -p <partition>` overrides the line below. Submit from
-# the workflow folder: SLURM resolves the --output path against the folder sbatch was run from. Cancelling the
-# controller (scancel) also cancels the jobs it submitted.
+# The controller needs little CPU or memory but must outlive the last job (a run from scratch takes about 9 h, plus
+# time in the queue), so queue it where long jobs are allowed; `sbatch -p <partition>` overrides the line below.
+# Submit from the workflow folder: SLURM resolves the --output path against the folder sbatch was run from.
+# Cancelling the controller (scancel) also cancels the jobs it submitted.
 #SBATCH --job-name=pga
 #SBATCH --partition=long
 #SBATCH --cpus-per-task=1

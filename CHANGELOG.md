@@ -5,6 +5,27 @@ The 2026-12-15 entry has the full list of tools.
 
 ## 2026-12-22
 
+### Haplotype sampling from a graph in GBZ version 4
+
+The pangenome graph can now be given in version 4 of the GBZ format, which stores repeated sequence only once. Haplotype
+sampling then needs 96 GB instead of 200, in the same time. The new config entry is `graph.gbz_v4`: the workflow uses that
+file if it exists, and `graph.gbz` as before if not.
+
+- A version 4 graph must already be without the sample being assembled.
+- Its results go to a folder of their own, `<graph.name>-gbz4`.
+- The sampled haplotypes are not the same ones as from the older format, though they fit the reads' k-mers equally well.
+  The variant calls from the two have not been compared yet.
+- We now run on the Dec 7 HPRC graph instead of the Oct 9 one.
+
+The sampling vg is now a merge of the pull request with vg master, which can read the format. On a graph in the older
+format it samples the same graph as before. It also builds the graph's r-index and distance index now.
+[docs/DETAILS.md](docs/DETAILS.md) says how to make a version 4 graph, and has a new table of the time and memory of each
+step.
+
+| Tool | Version | Used for |
+|---|---|---|
+| vg | [`000d49135`](https://github.com/shlokanegi/vg/commit/000d49135bcb7483b1579c7a78d5f4dd124996c8): [PR #5112](https://github.com/vgteam/vg/pull/5112) at `cafb4c5fd`, merged with vg master | pangenome graph indexes, haplotype sampling |
+
 ### vg call in less memory and time
 
 The call now runs with two more options.
@@ -85,6 +106,12 @@ index made by the previous version cannot be read by this one, so the workflow b
 
 The README now opens with what the workflow does, in five steps, and has a table of the options for ONT, HiFi and
 short reads. The entries of this changelog were reworded in plainer language. Versions and results are unchanged.
+
+### Smaller jobs for the haplotype index and the sampling
+
+With the faster vg, these two jobs finish sooner. For a graph in the older format, the haplotype index job now asks for
+48 threads, 450 GB and 4 hours (it was 16 threads, 620 GB and 36 hours), and the sampling job for 32 threads, 220 GB and
+2 hours (it was 16 threads, 200 GB and 3 hours). For a version 4 graph they ask for 390 GB and 120 GB.
 
 ## 2026-12-15
 

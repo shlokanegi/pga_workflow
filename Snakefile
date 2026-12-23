@@ -87,8 +87,22 @@ SAMPLING, VG_SAMPLING = pinned_vg(config["vg"].get("sampling") or config["vg"]["
 _, VG_INDEX = pinned_vg(config["vg"].get("index") or config["vg"]["main"], "vg.index")
 
 GRAPH = folder_name(need("graph", "name"), "graph.name")
-GRAPH_GBZ = need("graph", "gbz")
 REMOVE = [folder_name(s, "graph.remove_samples") for s in config["graph"].get("remove_samples") or []]
+# The pangenome graph is graph.gbz_v4 if that file exists, else graph.gbz. GBZ version 4 stores repeated sequence once,
+# which halves the memory of the sampling. It cuts the graph into other nodes, so its results get a folder of their
+# own; once there are results from it, the workflow stays with it. When vg removes a sample it writes every sequence
+# out again, so a version 4 graph has to come without the samples in graph.remove_samples.
+GBZ_V4 = config["graph"].get("gbz_v4")
+USE_V4 = bool(GBZ_V4) and (os.path.isfile(GBZ_V4) or os.path.exists(f"results/graphs/{GRAPH}-gbz4/graph.settings.json"))
+if USE_V4 and os.path.isfile(GBZ_V4):
+    with open(GBZ_V4, "rb") as f:
+        version = int.from_bytes(f.read(8)[4:], "little")     # the header: "GBZ ", then the version
+    if version < 4:
+        raise WorkflowError(f"config: graph.gbz_v4 = {GBZ_V4} is GBZ version {version}: give it as graph.gbz")
+GRAPH_GBZ = GBZ_V4 if USE_V4 else need("graph", "gbz")
+GRAPH += "-gbz4" if USE_V4 else ""
+MAKE_PANEL = bool(REMOVE) and not USE_V4
+logger.info(f"pangenome graph: {GRAPH_GBZ}" + ("" if USE_V4 or not GBZ_V4 else f" (there is no {GBZ_V4})"))
 K = int(need("sampling", "kmer_length"))
 HAPL_ARGS = config["sampling"].get("hapl_args") or ""
 SAMPLING_ARGS = need("sampling", "args")
@@ -116,7 +130,7 @@ INDEX_KIND, MINIMIZERS = ("shortread", "-k 29 -w 11") if READ_TYPE == "short" el
 
 # Results. Each folder filled by a pinned vg carries its commit, so the results of two builds never mix.
 GDIR = f"results/graphs/{GRAPH}"
-PANEL = f"{GDIR}/{GRAPH}.gbz" if REMOVE else GRAPH_GBZ          # nothing to remove: the graph as given
+PANEL = f"{GDIR}/{GRAPH}.gbz" if MAKE_PANEL else GRAPH_GBZ      # nothing to remove: the graph as given
 HAPL = f"{GDIR}/{GRAPH}.vg{SAMPLING}.hapl"
 RDIR = f"results/reads/{READS}"
 FASTQS = [f"{RDIR}/{READS}.fastq.gz"] if FROM_BAM else READ_PATHS
@@ -138,12 +152,12 @@ HOST = ('echo "node $(hostname -s), $(grep -m1 "model name" /proc/cpuinfo | cut 
 
 RESOURCES = {
     "panel_graph":       (8, 280, 2),
-    "graph_rindex":      (16, 140, 2),
+    "graph_rindex":      (16, 170, 2),
     "graph_distance":    (4, 230, 3),
-    "haplotype_index":   (16, 620, 36),
+    "haplotype_index":   (48, 450, 4),
     "reads_fastq":       (8, 8, 6),
     "count_kmers":       (32, 150, 2),
-    "sample_haplotypes": (16, 200, 3),
+    "sample_haplotypes": (32, 220, 2),
     "remove_reference":  (4, 70, 1),
     "giraffe_index":     (16, 120, 2),
     "giraffe":           (64, 100, 6),
@@ -156,6 +170,13 @@ RESOURCES = {
     "aardvark":          (16, 16, 1),
     "truvari":           (16, 32, 2),
 }
+if USE_V4:
+    RESOURCES.update({
+        "graph_rindex":      (16, 90, 2),
+        "graph_distance":    (4, 140, 3),
+        "haplotype_index":   (48, 390, 4),
+        "sample_haplotypes": (64, 120, 2),
+    })
 
 
 def slurm(rule_name, own=None):
@@ -293,7 +314,7 @@ rule alignments:
 
 # ---- 1. panel graph and haplotype index ---------------------------------------------------------
 
-if REMOVE:
+if MAKE_PANEL:
     rule panel_graph:
         """The pangenome graph without the samples in graph.remove_samples: the sample being assembled must not be
         among the haplotypes it is compared with. vg gbwt removes paths from a GBWT file only, so the GBZ's GBWT is
@@ -329,23 +350,30 @@ if REMOVE:
             """
 
 # The graph as given is never remade, so its time stamp must not make anything after it rerun.
-PANEL_IN = PANEL if REMOVE else ancient(PANEL)
+PANEL_IN = PANEL if MAKE_PANEL else ancient(PANEL)
 
 
 rule graph_rindex:
-    """The panel graph's r-index, which the haplotype index is built from."""
+    """The panel graph's r-index, which the haplotype index is built from. For a graph used as given this is the first
+    step, so it stops if a sample in graph.remove_samples is in the graph."""
     output:
         ri = f"{GDIR}/{GRAPH}.ri",
-        **({} if REMOVE else {"settings": GRAPH_RECORD}),
+        **({} if MAKE_PANEL else {"settings": GRAPH_RECORD}),
     input: PANEL_IN
-    params: settings = "" if REMOVE else json.dumps(RECORDS[GRAPH_RECORD])
+    params:
+        samples = " ".join(REMOVE),
+        settings = "" if MAKE_PANEL else json.dumps(RECORDS[GRAPH_RECORD]),
     log: f"{GDIR}/logs/graph_rindex.log"
     benchmark: f"{GDIR}/logs/graph_rindex.benchmark.tsv"
     threads: THREADS["graph_rindex"]
     resources: **SLURM["graph_rindex"]
     shell:
-        "{HOST} > {log}; {VG_MAIN} gbwt -p --num-threads {threads} -r {output.ri} -Z {input} >> {log} 2>&1"
-        + ("" if REMOVE else "; {RECORD} {params.settings:q} > {output.settings}")
+        "{HOST} > {log}; "
+        + ("" if MAKE_PANEL or not REMOVE else
+           "left=$({VG_SAMPLING} gbwt -S -L -Z {input} 2>> {log}); for s in {params.samples}; do "
+           "if grep -qxF \"$s\" <<< \"$left\"; then echo \"sample $s is in {input}\" >> {log}; exit 1; fi; done; ")
+        + "{VG_SAMPLING} gbwt -p --num-threads {threads} -r {output.ri} -Z {input} >> {log} 2>&1"
+        + ("" if MAKE_PANEL else "; {RECORD} {params.settings:q} > {output.settings}")
 
 
 rule graph_distance:
@@ -360,13 +388,13 @@ rule graph_distance:
     resources: **SLURM["graph_distance"]
     shell:
         "{HOST} > {log}; "
-        "{VG_MAIN} index -p -t {threads} --no-nested-distance -P {REF} -j {output} {input} >> {log} 2>&1"
+        "{VG_SAMPLING} index -p -t {threads} --no-nested-distance -P {REF} -j {output} {input} >> {log} 2>&1"
 
 
 rule haplotype_index:
     """The haplotype information that vg haplotypes samples from (.hapl): the top-level chains cut into subchains
     of about 10 kb, with the k-mers that tell each subchain's haplotypes apart. Built by the sampling vg, which reads
-    it. The longest step: 16 h for the unclipped HPRC graph."""
+    it. About 50 min for the unclipped HPRC graph on 48 threads."""
     output:
         hapl = HAPL,
         settings = f"{HAPL}.settings.json",

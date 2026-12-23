@@ -11,8 +11,11 @@ reads:
 
 graph:
   name: hprc-noclip-noHG002    # names the graph's results folder: give a new graph a new name
-  gbz: /path/to/hprc-mc-chm13-noclip.gbz # the full, unclipped pangenome graph
-  remove_samples: [HG002]      # removed from the graph first: the sample being assembled, when the graph holds it.
+  # The full, unclipped pangenome graph. gbz_v4 is used if that file exists, else gbz.
+  gbz_v4: /path/to/hprc-mc-chm13-noclip-noHG002.v4.gbz   # in GBZ version 4: the haplotype sampling takes half the
+                               # memory. It must already be without remove_samples; docs/DETAILS.md: how to make one
+  gbz: /path/to/hprc-mc-chm13-noclip.gbz                 # in the older GBZ format
+  remove_samples: [HG002]      # removed from gbz first: the sample being assembled, when the graph holds it.
                                # [] uses the graph as it is, e.g. one that is already without the sample.
 
 reference_sample: CHM13        # the graph's reference: the VCF is on its paths
@@ -21,12 +24,12 @@ reference_sample: CHM13        # the graph's reference: the VCF is on its paths
 # `<binary> version` reports `commit`. Results folders carry the commit, so a new commit never overwrites the
 # results of another. Build a commit with scripts/build_vg.sh <commit> [<pull request>].
 vg:
-  main:                        # graph preparation and Giraffe: a vg release or master commit
+  main:                        # Giraffe, and removing samples from graphs: a vg release or master commit
     commit: 9dd45124a
     binary: /path/to/vg-builds/vg_9dd45124a
-  sampling:                    # vg haplotypes, from vgteam/vg pull request 5112 until it is merged; then leave this
-    commit: cafb4c5fd          # out to use `main`
-    binary: /path/to/vg-builds/vg_cafb4c5fd
+  sampling:                    # the graph's indexes and vg haplotypes: vgteam/vg pull request 5112, with vg master
+    commit: 000d49135          # merged in to read GBZ version 4 (scripts/build_vg.sh 000d49135 shlokanegi/vg).
+    binary: /path/to/vg-builds/vg_000d49135    # Once a vg release has both, leave this out to use `main`
   index:                       # the Giraffe indexes: `main` with a faster k-mer count for the minimizers, until
     commit: 80b329d0d          # that is in vg (scripts/build_vg.sh 80b329d0d shlokanegi/vg); leave this out to
     binary: /path/to/vg-builds/vg_80b329d0d    # build them with `main` (same indexes, 41 min instead of 17)

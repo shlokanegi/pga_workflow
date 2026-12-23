@@ -38,7 +38,7 @@ git clone https://github.com/shlokanegi/pga_workflow.git && cd pga_workflow
 # (a commit from an open pull request also needs the pull request's number, one on a fork the fork's name)
 export VG_BUILDS=/path/to/vg-builds
 scripts/build_vg.sh 9dd45124a
-scripts/build_vg.sh cafb4c5fd 5112
+scripts/build_vg.sh 000d49135 shlokanegi/vg
 scripts/build_vg.sh 80b329d0d shlokanegi/vg
 scripts/build_vg.sh 58019bb36 5134
 
@@ -108,8 +108,8 @@ per-chromosome FASTA files. Its README explains how to run it.
 
 | Step | Tool and version |
 |---|---|
-| Pangenome | HPRC Minigraph-Cactus graph on CHM13, unclipped (`hprc-oct9-mc-chm13-pgrealign-noclip`), with HG002 removed |
-| Haplotype sampling | vg [`cafb4c5fd`](https://github.com/vgteam/vg/commit/cafb4c5fd0748df3a92dddc3126653ef581cdf3f), from [PR #5112](https://github.com/vgteam/vg/pull/5112) |
+| Pangenome | HPRC Minigraph-Cactus graph on CHM13, unclipped (`hprc-dec7-mc-chm13.full`), with HG002 removed, in GBZ version 4 |
+| Haplotype sampling | vg [`000d49135`](https://github.com/shlokanegi/vg/commit/000d49135bcb7483b1579c7a78d5f4dd124996c8): [PR #5112](https://github.com/vgteam/vg/pull/5112) at `cafb4c5fd`, with vg master merged in to read GBZ version 4 |
 | Giraffe indexes | vg [`80b329d0d`](https://github.com/shlokanegi/vg/commit/80b329d0da5585b9fdbc574e1cfd859cda9fd0d6): `9dd45124a` with a faster k-mer count, same indexes |
 | Mapping | vg Giraffe [`9dd45124a`](https://github.com/vgteam/vg/commit/9dd45124ad5a846a177e8e21d03101cbadf15d23) |
 | Calling and assembly | vg call [`58019bb36`](https://github.com/vgteam/vg/commit/58019bb36c66e77ecdfdf0936f3330bdf97f69c7), from [PR #5134](https://github.com/vgteam/vg/pull/5134), with hifiasm from [our fork](https://github.com/shlokanegi/hifiasm/tree/overlap-cap) |
